@@ -4,6 +4,7 @@ export enum ApiKeyRole {
   ADMIN = 'admin',
   OPERATOR = 'operator',
   VIEWER = 'viewer',
+  TRANSIENT_SENDER = 'transient_sender',
 }
 
 @Entity('api_keys')

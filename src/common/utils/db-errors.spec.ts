@@ -16,6 +16,10 @@ describe('isMissingTableError', () => {
     expect(isMissingTableError(qfe('SQLITE_ERROR: no such table: templates', 'SQLITE_ERROR'))).toBe(true);
   });
 
+  it('recognizes the raw SqliteError emitted by the better-sqlite3 query runner', () => {
+    expect(isMissingTableError(driverErr('no such table: templates', 'SQLITE_ERROR'))).toBe(true);
+  });
+
   it('does NOT treat a genuine SQLite failure as missing-table (it must surface)', () => {
     // A lock/IO error and a syntax error both need to propagate — swallowing them is the very bug this
     // classifier exists to prevent. Note the syntax error shares the generic SQLITE_ERROR code.
@@ -23,13 +27,16 @@ describe('isMissingTableError', () => {
     expect(isMissingTableError(qfe('SQLITE_ERROR: near "FROM": syntax error', 'SQLITE_ERROR'))).toBe(false);
   });
 
-  it('does not classify a non-QueryFailedError (even if its text mentions a missing table)', () => {
+  it('does not classify an untyped error merely because its text mentions a missing table', () => {
     expect(isMissingTableError(new Error('no such table: x'))).toBe(false);
     expect(isMissingTableError(undefined)).toBe(false);
   });
 
   it('leaves isUniqueViolation behaviour intact (regression guard for the shared module)', () => {
     expect(isUniqueViolation(qfe('duplicate key value violates unique constraint', '23505'))).toBe(true);
+    expect(isUniqueViolation(driverErr('UNIQUE constraint failed: sessions.name', 'SQLITE_CONSTRAINT_UNIQUE'))).toBe(
+      true,
+    );
     expect(isMissingTableError(qfe('duplicate key value violates unique constraint', '23505'))).toBe(false);
   });
 });

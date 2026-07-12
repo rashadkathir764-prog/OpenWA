@@ -964,6 +964,44 @@ export class WhatsAppWebJsAdapter extends EventEmitter implements IWhatsAppEngin
     };
   }
 
+  /**
+   * OTP/private machine-text path. Unlike resolveSendId/sendResolved, this deliberately does not
+   * populate resolvedSendIds or LidMappingStore: both would retain the recipient beyond the send.
+   * It still resolves @c.us to WhatsApp's current @lid when required and retries that resolution once
+   * for the same migration race handled by ordinary sends.
+   */
+  async sendTransientTextMessage(chatId: string, text: string): Promise<MessageResult> {
+    this.ensureReady();
+    if (!chatId.endsWith('@c.us')) {
+      throw new Error('Transient text only supports individual @c.us recipients');
+    }
+
+    const resolveWithoutRetention = async (): Promise<string> => {
+      try {
+        return (await this.getNumberId(chatId)) ?? chatId;
+      } catch {
+        return chatId;
+      }
+    };
+
+    const send = (to: string) => this.client!.sendMessage(to, text);
+    const to = await resolveWithoutRetention();
+    let msg;
+    try {
+      msg = await send(to);
+    } catch (error) {
+      if (!isNoLidForUserError(error)) throw error;
+      const fresh = await resolveWithoutRetention();
+      if (fresh === to) throw error;
+      msg = await send(fresh);
+    }
+
+    return {
+      id: msg.id._serialized,
+      timestamp: msg.timestamp,
+    };
+  }
+
   async sendImageMessage(chatId: string, media: MediaInput): Promise<MessageResult> {
     return this.sendMediaMessage(chatId, media);
   }

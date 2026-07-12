@@ -5,13 +5,14 @@ import { Message } from '../message/entities/message.entity';
 import { SessionService } from './session.service';
 import { SessionController } from './session.controller';
 import { WebhookModule } from '../webhook/webhook.module';
+import { TransientMessageRegistry } from './transient-message-registry.service';
 
 @Module({
   // WebhookModule does not import SessionModule back, so the dependency is one-directional —
   // no forwardRef() needed.
   imports: [TypeOrmModule.forFeature([Session, Message], 'data'), WebhookModule],
   controllers: [SessionController],
-  providers: [SessionService],
-  exports: [SessionService],
+  providers: [SessionService, TransientMessageRegistry],
+  exports: [SessionService, TransientMessageRegistry],
 })
 export class SessionModule {}

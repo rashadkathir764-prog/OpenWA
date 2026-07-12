@@ -7,11 +7,20 @@ import { QueryFailedError } from 'typeorm';
  * supported.
  */
 export function isUniqueViolation(err: unknown): boolean {
-  if (!(err instanceof QueryFailedError)) return false;
-  const driver = err.driverError as { code?: string; message?: string } | undefined;
+  const driver =
+    err instanceof QueryFailedError
+      ? (err.driverError as { code?: string; message?: string } | undefined)
+      : err instanceof Error
+        ? (err as Error & { code?: string })
+        : undefined;
+  if (!driver) return false;
   const code = driver?.code ?? '';
-  const message = driver?.message ?? err.message ?? '';
-  return code === '23505' /* postgres */ || /UNIQUE constraint failed|SQLITE_CONSTRAINT/i.test(message);
+  const message = driver.message ?? (err instanceof Error ? err.message : '');
+  return (
+    code === '23505' /* postgres */ ||
+    /^SQLITE_CONSTRAINT(?:_UNIQUE|_PRIMARYKEY)?$/.test(code) ||
+    /UNIQUE constraint failed/i.test(message)
+  );
 }
 
 /**
@@ -23,9 +32,14 @@ export function isUniqueViolation(err: unknown): boolean {
  * QueryFailedError so a future TypeORM change to the nesting fails toward the regex still matching.
  */
 export function isMissingTableError(err: unknown): boolean {
-  if (!(err instanceof QueryFailedError)) return false;
-  const driver = err.driverError as { code?: string; message?: string } | undefined;
+  const driver =
+    err instanceof QueryFailedError
+      ? (err.driverError as { code?: string; message?: string } | undefined)
+      : err instanceof Error
+        ? (err as Error & { code?: string })
+        : undefined;
+  if (!driver) return false;
   if (driver?.code === '42P01') return true; // postgres undefined_table
-  const message = `${driver?.message ?? ''} ${err.message ?? ''}`;
-  return /no such table/i.test(message);
+  const message = `${driver.message ?? ''} ${err instanceof Error ? err.message : ''}`;
+  return driver.code === 'SQLITE_ERROR' && /no such table/i.test(message);
 }

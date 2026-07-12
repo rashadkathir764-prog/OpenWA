@@ -145,6 +145,17 @@ export class SessionController {
     return this.transformSession(session);
   }
 
+  @Get(':id/otp-readiness')
+  @RequireRole(ApiKeyRole.TRANSIENT_SENDER)
+  @ApiOperation({ summary: 'Check whether this session can accept transient OTP text sends' })
+  @ApiParam({ name: 'id', description: 'Session ID' })
+  @ApiResponse({ status: 200, description: 'Live OTP send capability state' })
+  @ApiResponse({ status: 403, description: 'Dedicated transient sender role required' })
+  @ApiResponse({ status: 404, description: 'Session not found' })
+  async getOtpReadiness(@Param('id', ParseUUIDPipe) id: string): Promise<{ ready: boolean; transientText: boolean }> {
+    return this.sessionService.getOtpReadiness(id);
+  }
+
   @Post(':id/force-kill')
   @RequireRole(ApiKeyRole.OPERATOR)
   @ApiOperation({ summary: 'Force-kill a stuck session (SIGKILL its wedged engine, then tear it down)' })

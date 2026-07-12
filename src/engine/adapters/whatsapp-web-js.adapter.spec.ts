@@ -1673,6 +1673,19 @@ describe('LID mapping persistence to LidMappingStore (#583 R3)', () => {
     expect(remember).toHaveBeenCalledWith('159442138038327', '529934031058', 's1');
   });
 
+  it('sends transient text to a resolved @lid without caching or persisting the recipient mapping', async () => {
+    const remember = jest.fn().mockResolvedValue(undefined);
+    const getNumberId = jest.fn().mockResolvedValue({ _serialized: '159442138038327@lid' });
+    const sendMessage = jest.fn().mockResolvedValue(sentMessage);
+    const adapter = readyWithStore({ getNumberId, sendMessage }, makeStore(remember));
+
+    await adapter.sendTransientTextMessage('529934031058@c.us', 'رمز التحقق 123456');
+
+    expect(sendMessage).toHaveBeenCalledWith('159442138038327@lid', 'رمز التحقق 123456');
+    expect(remember).not.toHaveBeenCalled();
+    expect((adapter as unknown as { resolvedSendIds: Map<string, string> }).resolvedSendIds.size).toBe(0);
+  });
+
   it('does not persist a confirmed non-migrated (@c.us) resolution', async () => {
     const remember = jest.fn().mockResolvedValue(undefined);
     const getNumberId = jest.fn().mockResolvedValue({ _serialized: '628@c.us' });

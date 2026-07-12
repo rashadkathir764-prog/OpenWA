@@ -72,6 +72,13 @@ export class ApiKeyGuard implements CanActivate {
     // Validate API key
     const apiKey = await this.authService.validateApiKey(apiKeyHeader, clientIp, sessionId);
 
+    // A transient sender is a machine credential with an intentionally non-hierarchical role: it may
+    // call only handlers that opt in explicitly. Without this fail-closed branch, every authenticated
+    // route lacking @RequireRole metadata would become readable by the OTP integration key.
+    if (apiKey.role === ApiKeyRole.TRANSIENT_SENDER && requiredRole !== ApiKeyRole.TRANSIENT_SENDER) {
+      throw new ForbiddenException('Transient sender key is restricted to transient-send routes');
+    }
+
     if (requiredRole && !this.authService.hasPermission(apiKey, requiredRole)) {
       throw new ForbiddenException(`Insufficient permissions. Required: ${requiredRole}`);
     }

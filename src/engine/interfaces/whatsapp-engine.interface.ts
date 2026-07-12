@@ -442,6 +442,11 @@ export interface IWhatsAppEngine {
 
   // Messaging - Basic
   sendTextMessage(chatId: string, text: string, mentions?: string[]): Promise<MessageResult>;
+  /**
+   * Send short machine-generated text without ordinary message persistence or recipient mapping.
+   * Engines that cannot guarantee that contract must leave this capability undefined.
+   */
+  sendTransientTextMessage?(chatId: string, text: string): Promise<MessageResult>;
   sendImageMessage(chatId: string, media: MediaInput): Promise<MessageResult>;
   sendVideoMessage(chatId: string, media: MediaInput): Promise<MessageResult>;
   sendAudioMessage(chatId: string, media: MediaInput): Promise<MessageResult>;

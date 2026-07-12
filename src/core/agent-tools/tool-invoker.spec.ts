@@ -93,6 +93,14 @@ describe('invokeTool', () => {
     );
   });
 
+  it('denies a transient sender key from the MCP tool surface', async () => {
+    const a = auth({ role: ApiKeyRole.TRANSIENT_SENDER });
+
+    await expect(invokeTool(readTool, { n: 1 }, 'rawkey', a as unknown as AuthService)).rejects.toBeInstanceOf(
+      ForbiddenException,
+    );
+  });
+
   // FIX 3(b): onAuthenticated callback
   it('calls onAuthenticated with apiKey.id after successful validateApiKey', async () => {
     const a = auth({ id: 'key-abc' });

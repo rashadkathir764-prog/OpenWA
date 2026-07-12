@@ -10,12 +10,14 @@ import { TemplateService } from '../template/template.service';
 import { Template } from '../template/entities/template.entity';
 import { SsrfBlockedError } from '../../common/security/ssrf-guard';
 import { LidMappingStoreService } from '../../engine/identity/lid-mapping-store.service';
+import { TransientMessageRegistry } from '../session/transient-message-registry.service';
 
 const mockEngineResult = { id: 'wa-msg-1', timestamp: 1706868000 };
 
 function createMockEngine() {
   return {
     sendTextMessage: jest.fn().mockResolvedValue(mockEngineResult),
+    sendTransientTextMessage: jest.fn().mockResolvedValue(mockEngineResult),
     sendImageMessage: jest.fn().mockResolvedValue(mockEngineResult),
     sendVideoMessage: jest.fn().mockResolvedValue(mockEngineResult),
     sendAudioMessage: jest.fn().mockResolvedValue(mockEngineResult),
@@ -41,6 +43,7 @@ describe('MessageService', () => {
   let hookManager: jest.Mocked<Partial<HookManager>>;
   let templateService: jest.Mocked<Partial<TemplateService>>;
   let lidMappingStore: { lidsForPhone: jest.Mock };
+  let transientRegistry: { reserve: jest.Mock; cancel: jest.Mock };
   let mockEngine: ReturnType<typeof createMockEngine>;
 
   // Auto-typing is on by default; disable it for the unrelated send tests so they don't incur the
@@ -82,6 +85,10 @@ describe('MessageService', () => {
     };
 
     lidMappingStore = { lidsForPhone: jest.fn().mockReturnValue([]) };
+    transientRegistry = {
+      reserve: jest.fn().mockReturnValue({ id: 'claim-1', fingerprint: 'digest-1' }),
+      cancel: jest.fn(),
+    };
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
@@ -91,6 +98,7 @@ describe('MessageService', () => {
         { provide: HookManager, useValue: hookManager },
         { provide: TemplateService, useValue: templateService },
         { provide: LidMappingStoreService, useValue: lidMappingStore },
+        { provide: TransientMessageRegistry, useValue: transientRegistry },
       ],
     }).compile();
 
@@ -214,6 +222,55 @@ describe('MessageService', () => {
       await expect(service.sendText('inactive', { chatId: 'test@c.us', text: 'hello' })).rejects.toThrow(
         BadRequestException,
       );
+    });
+  });
+
+  describe('sendTransientText', () => {
+    it('sends through the engine without persistence, plugins, webhooks or typing simulation', async () => {
+      const result = await service.sendTransientText('sess-1', {
+        chatId: '967700000001@c.us',
+        text: 'رمز التحقق 123456',
+      });
+
+      expect(result).toEqual({ messageId: 'wa-msg-1', timestamp: 1706868000 });
+      expect(transientRegistry.reserve).toHaveBeenCalledWith('sess-1', 'رمز التحقق 123456');
+      expect(mockEngine.sendTransientTextMessage).toHaveBeenCalledWith('967700000001@c.us', 'رمز التحقق 123456');
+      expect(mockEngine.sendTextMessage).not.toHaveBeenCalled();
+      expect(repository.create).not.toHaveBeenCalled();
+      expect(repository.save).not.toHaveBeenCalled();
+      expect(hookManager.execute).not.toHaveBeenCalled();
+      expect(mockEngine.sendChatState).not.toHaveBeenCalled();
+      expect(transientRegistry.cancel).not.toHaveBeenCalled();
+    });
+
+    it('cancels the suppression claim when the engine rejects the send', async () => {
+      mockEngine.sendTransientTextMessage.mockRejectedValueOnce(new Error('engine unavailable'));
+
+      await expect(
+        service.sendTransientText('sess-1', {
+          chatId: '967700000001@c.us',
+          text: 'رمز التحقق 123456',
+        }),
+      ).rejects.toThrow('engine unavailable');
+
+      expect(transientRegistry.cancel).toHaveBeenCalledWith({ id: 'claim-1', fingerprint: 'digest-1' });
+      expect(repository.create).not.toHaveBeenCalled();
+      expect(repository.save).not.toHaveBeenCalled();
+      expect(hookManager.execute).not.toHaveBeenCalled();
+    });
+
+    it('fails closed instead of falling back to the persistent sender when the capability is absent', async () => {
+      delete (mockEngine as { sendTransientTextMessage?: jest.Mock }).sendTransientTextMessage;
+
+      await expect(
+        service.sendTransientText('sess-1', {
+          chatId: '967700000001@c.us',
+          text: 'رمز التحقق 123456',
+        }),
+      ).rejects.toThrow('Transient text sending is unavailable');
+
+      expect(mockEngine.sendTextMessage).not.toHaveBeenCalled();
+      expect(transientRegistry.reserve).not.toHaveBeenCalled();
     });
   });
 

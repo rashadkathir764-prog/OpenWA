@@ -33,14 +33,13 @@ export function resolveSeedApiKey(): string {
 }
 
 /**
- * The line to print for the API key in the startup banner. The full raw key is shown ONLY when it was
- * just created (first run, when the operator needs to capture it once). On every subsequent boot the
- * key is masked to a short non-secret fingerprint, so the live admin key is not re-written to the log
- * pipeline (Docker/Loki/CloudWatch) on each restart — it stays in `data/.api-key` (0600) and the
- * dashboard. A placeholder (e.g. "(check dashboard for keys)") is passed through unchanged.
+ * The line to print for the API key in the startup banner. The full raw key is never logged, including
+ * on first boot, because container output commonly enters a durable log pipeline. The key stays in
+ * `data/.api-key` (0600) and the dashboard. A placeholder (for example
+ * "(check dashboard for keys)") is passed through unchanged.
  */
 export function bannerKeyLine(displayKey: string, isNewKey: boolean): string {
-  if (isNewKey) return displayKey;
+  void isNewKey;
   if (displayKey.startsWith('(')) return displayKey;
   return `${displayKey.slice(0, 8)}… (full key in data/.api-key or the dashboard)`;
 }
@@ -324,7 +323,14 @@ export class AuthService implements OnModuleInit {
   }
 
   hasPermission(apiKey: ApiKey, requiredRole: ApiKeyRole): boolean {
-    const roleHierarchy: Record<ApiKeyRole, number> = {
+    if (requiredRole === ApiKeyRole.TRANSIENT_SENDER) {
+      return apiKey.role === ApiKeyRole.ADMIN || apiKey.role === ApiKeyRole.TRANSIENT_SENDER;
+    }
+    if (apiKey.role === ApiKeyRole.TRANSIENT_SENDER) {
+      return false;
+    }
+
+    const roleHierarchy: Record<Exclude<ApiKeyRole, ApiKeyRole.TRANSIENT_SENDER>, number> = {
       [ApiKeyRole.VIEWER]: 1,
       [ApiKeyRole.OPERATOR]: 2,
       [ApiKeyRole.ADMIN]: 3,

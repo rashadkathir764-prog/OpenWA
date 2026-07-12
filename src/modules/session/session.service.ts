@@ -45,6 +45,7 @@ import {
   deliveryStatusToAck,
   ackStatusTransitionFrom,
 } from '../message/message-status.util';
+import { TransientMessageRegistry } from './transient-message-registry.service';
 
 interface ReconnectState {
   attempts: number;
@@ -163,6 +164,7 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
     private readonly eventsGateway: EventsGateway,
     private readonly webhookService: WebhookService,
     private readonly hookManager: HookManager,
+    private readonly transientMessageRegistry: TransientMessageRegistry,
     @Optional()
     private readonly configService?: ConfigService,
     // Shared lid<->phone table (global). Used to persist an inbound @lid sender's resolved phone so
@@ -695,10 +697,10 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
       },
       onReady: (phone: string, pushName: string): void => {
         if (!this.isLiveEngine(id, engine)) return;
-        this.logger.log(`Session ready: ${phone}`, {
+        // The linked phone and push name are required for the authenticated event and persisted
+        // session state, but they are account PII and must never be copied into application logs.
+        this.logger.log('Session ready', {
           sessionId: id,
-          phone,
-          pushName,
           action: 'ready',
         });
 
@@ -902,6 +904,13 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
         // Status/Story posts are account-created but not real conversations; don't emit `message.sent`
         // for them. The adapter flags these (the engine-specific pseudo-JID stays out of this layer).
         if (message.isStatusBroadcast) {
+          return;
+        }
+
+        // A transient machine send reserves this exact fingerprint before calling the engine. Consume
+        // it before any logging/activity write/plugin/webhook/socket work so OTP recipient and text do
+        // not escape through the ordinary message_create lifecycle, even when the echo races the send.
+        if (this.transientMessageRegistry.consume(id, message.body)) {
           return;
         }
 
@@ -1482,6 +1491,16 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
 
   getEngine(id: string): IWhatsAppEngine | undefined {
     return this.engines.get(id);
+  }
+
+  async getOtpReadiness(id: string): Promise<{ ready: boolean; transientText: boolean }> {
+    const session = await this.findOne(id);
+    const engine = this.engines.get(id);
+    const transientText = typeof engine?.sendTransientTextMessage === 'function';
+    return {
+      ready: session.status === SessionStatus.READY && transientText,
+      transientText,
+    };
   }
 
   /**

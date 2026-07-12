@@ -1,6 +1,6 @@
 import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
-import { SendTextMessageDto, SendMediaMessageDto } from './send-message.dto';
+import { SendTextMessageDto, SendMediaMessageDto, SendTransientTextDto } from './send-message.dto';
 
 // Mirror the global ValidationPipe (main.ts): whitelist + forbidNonWhitelisted strip/reject unknown props.
 const validateDto = (cls: new () => object, obj: unknown) =>
@@ -58,5 +58,37 @@ describe('SendMediaMessageDto mentions', () => {
       mentions: ['62811@c.us'],
     });
     expect(errors).toHaveLength(0);
+  });
+});
+
+describe('SendTransientTextDto', () => {
+  it('accepts only an individual WhatsApp recipient and a bounded text body', async () => {
+    await expect(
+      validateDto(SendTransientTextDto, { chatId: '967700000001@c.us', text: 'رمز التحقق 123456' }),
+    ).resolves.toHaveLength(0);
+  });
+
+  it.each(['120363000000@g.us', 'status@broadcast', '967700000001@s.whatsapp.net', '123@c.us', '0123456789@c.us'])(
+    'rejects non-individual or malformed recipient %s',
+    async chatId => {
+      expect(await validateDto(SendTransientTextDto, { chatId, text: 'رمز 123456' })).not.toHaveLength(0);
+    },
+  );
+
+  it('rejects an empty or oversized body', async () => {
+    expect(await validateDto(SendTransientTextDto, { chatId: '967700000001@c.us', text: '' })).not.toHaveLength(0);
+    expect(
+      await validateDto(SendTransientTextDto, { chatId: '967700000001@c.us', text: 'x'.repeat(513) }),
+    ).not.toHaveLength(0);
+  });
+
+  it('rejects extra features such as mentions', async () => {
+    expect(
+      await validateDto(SendTransientTextDto, {
+        chatId: '967700000001@c.us',
+        text: 'رمز 123456',
+        mentions: ['967700000001@c.us'],
+      }),
+    ).not.toHaveLength(0);
   });
 });

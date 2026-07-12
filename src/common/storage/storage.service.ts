@@ -390,7 +390,10 @@ export class StorageService {
         if (entry.isDirectory()) {
           queue.push({ dir: relativePath, depth: depth + 1 });
         } else if (entry.isFile()) {
-          files.push(relativePath);
+          // Storage keys are API/database identifiers, not host filesystem paths.
+          // Keep them stable across Windows and Linux while retaining native paths
+          // internally for traversal and reads.
+          files.push(relativePath.split(path.sep).join('/'));
           if (files.length >= maxFiles) return files; // cap reached — stop early
         }
       }

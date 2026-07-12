@@ -1,9 +1,15 @@
-import { Injectable, BadRequestException, Optional } from '@nestjs/common';
+import { Injectable, BadRequestException, Optional, ServiceUnavailableException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { SessionService } from '../session/session.service';
-import { SendTextMessageDto, SendMediaMessageDto, SendAudioMessageDto, MessageResponseDto } from './dto';
+import {
+  SendTextMessageDto,
+  SendTransientTextDto,
+  SendMediaMessageDto,
+  SendAudioMessageDto,
+  MessageResponseDto,
+} from './dto';
 import { SendTemplateMessageDto } from './dto/send-template.dto';
 import { assertBase64WithinMediaCap } from './media-cap.util';
 import { MediaInput, IWhatsAppEngine, MessageResult } from '../../engine/interfaces/whatsapp-engine.interface';
@@ -16,6 +22,7 @@ import { SsrfBlockedError, SSRF_BLOCKED_CLIENT_MESSAGE } from '../../common/secu
 import { userPart } from '../../engine/identity/wa-id';
 import { resolveFeatureFlags } from '../../config/feature-flags';
 import { LidMappingStoreService } from '../../engine/identity/lid-mapping-store.service';
+import { TransientMessageRegistry } from '../session/transient-message-registry.service';
 
 export interface GetMessagesOptions {
   chatId?: string;
@@ -36,6 +43,7 @@ export class MessageService {
     private readonly hookManager: HookManager,
     private readonly templateService: TemplateService,
     private readonly lidMappingStore: LidMappingStoreService,
+    private readonly transientMessageRegistry: TransientMessageRegistry,
     @Optional()
     private readonly configService?: ConfigService,
   ) {}
@@ -71,6 +79,27 @@ export class MessageService {
     // `message_create`) with a consistent IncomingMessage payload for ALL sends (text, media,
     // and phone-composed), so it is intentionally not fired here to avoid a double dispatch.
     return this.persistSentState(message, result);
+  }
+
+  /**
+   * Send one short machine-generated text without storing it or exposing it to the general message
+   * lifecycle. The reservation is created before the engine call so a synchronous message_create
+   * echo can be suppressed even if it races ahead of the resolved send promise.
+   */
+  async sendTransientText(sessionId: string, dto: SendTransientTextDto): Promise<MessageResponseDto> {
+    const engine = this.getEngine(sessionId);
+    if (typeof engine.sendTransientTextMessage !== 'function') {
+      throw new ServiceUnavailableException('Transient text sending is unavailable');
+    }
+    const claim = this.transientMessageRegistry.reserve(sessionId, dto.text);
+
+    try {
+      const result = await engine.sendTransientTextMessage(dto.chatId, dto.text);
+      return { messageId: result.id, timestamp: result.timestamp };
+    } catch (error) {
+      this.transientMessageRegistry.cancel(claim);
+      throw this.toClientFacingError(error);
+    }
   }
 
   /**

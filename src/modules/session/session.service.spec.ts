@@ -17,6 +17,7 @@ import { WebhookService } from '../webhook/webhook.service';
 import { HookManager } from '../../core/hooks';
 import { IncomingMessage, EngineEventCallbacks, EngineStatus } from '../../engine/interfaces/whatsapp-engine.interface';
 import { BaileysSessionStore } from '../../engine/adapters/baileys-session-store';
+import { TransientMessageRegistry } from './transient-message-registry.service';
 
 function createMockSession(overrides: Partial<Session> = {}): Session {
   return {
@@ -47,6 +48,7 @@ describe('SessionService', () => {
   let hookManager: jest.Mocked<Partial<HookManager>>;
   let configService: jest.Mocked<Partial<ConfigService>>;
   let lidMappingStore: jest.Mocked<Partial<LidMappingStoreService>>;
+  let transientMessageRegistry: { consume: jest.Mock };
   let mockEngine: Record<string, jest.Mock>;
 
   beforeEach(async () => {
@@ -103,6 +105,7 @@ describe('SessionService', () => {
       deleteChat: jest.fn().mockResolvedValue(true),
       sendChatState: jest.fn().mockResolvedValue(undefined),
       resolveContactPhone: jest.fn().mockResolvedValue('628111222333'),
+      sendTransientTextMessage: jest.fn().mockResolvedValue({ id: 'wa-msg-1', timestamp: 1706868000 }),
     };
 
     engineFactory = {
@@ -139,6 +142,7 @@ describe('SessionService', () => {
       getCached: jest.fn().mockReturnValue(undefined),
       lidsForPhone: jest.fn().mockReturnValue([]),
     };
+    transientMessageRegistry = { consume: jest.fn().mockReturnValue(false) };
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
@@ -161,6 +165,7 @@ describe('SessionService', () => {
         { provide: HookManager, useValue: hookManager },
         { provide: ConfigService, useValue: configService },
         { provide: LidMappingStoreService, useValue: lidMappingStore },
+        { provide: TransientMessageRegistry, useValue: transientMessageRegistry },
       ],
     }).compile();
 
@@ -182,6 +187,44 @@ describe('SessionService', () => {
       expect(good.destroy).toHaveBeenCalledTimes(1);
       expect(bad.destroy).toHaveBeenCalledTimes(1);
       expect(engines.size).toBe(0);
+    });
+  });
+
+  describe('getOtpReadiness', () => {
+    it('reports ready only when the durable session state is READY and its engine is loaded', async () => {
+      (repository.findOne as jest.Mock).mockResolvedValue(createMockSession({ status: SessionStatus.READY }));
+      (service as unknown as { engines: Map<string, unknown> }).engines.set('sess-uuid-1', mockEngine);
+
+      await expect(service.getOtpReadiness('sess-uuid-1')).resolves.toEqual({
+        ready: true,
+        transientText: true,
+      });
+    });
+
+    it('fails closed when either the durable state or live engine is absent', async () => {
+      (repository.findOne as jest.Mock).mockResolvedValue(createMockSession({ status: SessionStatus.READY }));
+      await expect(service.getOtpReadiness('sess-uuid-1')).resolves.toEqual({
+        ready: false,
+        transientText: false,
+      });
+
+      (repository.findOne as jest.Mock).mockResolvedValue(createMockSession({ status: SessionStatus.DISCONNECTED }));
+      (service as unknown as { engines: Map<string, unknown> }).engines.set('sess-uuid-1', mockEngine);
+      await expect(service.getOtpReadiness('sess-uuid-1')).resolves.toEqual({
+        ready: false,
+        transientText: true,
+      });
+    });
+
+    it('fails closed when the live engine lacks the dedicated transient sender capability', async () => {
+      (repository.findOne as jest.Mock).mockResolvedValue(createMockSession({ status: SessionStatus.READY }));
+      delete mockEngine.sendTransientTextMessage;
+      (service as unknown as { engines: Map<string, unknown> }).engines.set('sess-uuid-1', mockEngine);
+
+      await expect(service.getOtpReadiness('sess-uuid-1')).resolves.toEqual({
+        ready: false,
+        transientText: false,
+      });
     });
   });
 
@@ -1200,6 +1243,33 @@ describe('SessionService', () => {
       expect(sent[0][0]).toBe('sess-uuid-1');
     });
 
+    it('suppresses a reserved transient echo before logs, hooks, webhooks, sockets or activity writes', async () => {
+      transientMessageRegistry.consume.mockReturnValueOnce(true);
+      const callbacks = await startAndCaptureCallbacks();
+      (repository.update as jest.Mock).mockClear();
+      (hookManager.execute as jest.Mock).mockClear();
+      (webhookService.dispatch as jest.Mock).mockClear();
+      (eventsGateway.emitMessageSent as jest.Mock).mockClear();
+
+      callbacks.onMessageCreate!(
+        makeMessage({
+          id: 'wa-otp-1',
+          from: 'me@c.us',
+          to: '159442138038327@lid',
+          chatId: '159442138038327@lid',
+          body: 'رمز التحقق 123456',
+          fromMe: true,
+        }),
+      );
+      await flush();
+
+      expect(transientMessageRegistry.consume).toHaveBeenCalledWith('sess-uuid-1', 'رمز التحقق 123456');
+      expect(repository.update).not.toHaveBeenCalled();
+      expect(hookManager.execute).not.toHaveBeenCalled();
+      expect(webhookService.dispatch).not.toHaveBeenCalled();
+      expect(eventsGateway.emitMessageSent).not.toHaveBeenCalled();
+    });
+
     it('does NOT persist an outgoing (message_create) self-message to the messages table', async () => {
       // Contract lock: message_create also fires for API sends (already persisted by the REST send
       // path), so a naive save here would double-persist. Phone-composed sends are therefore
@@ -1898,6 +1968,23 @@ describe('SessionService', () => {
       expect(auth).toHaveLength(1);
       expect(auth[0][0]).toBe('sess-uuid-1');
       expect(auth[0][2]).toMatchObject({ sessionId: 'sess-uuid-1', phone: '628123', pushName: 'Alice' });
+    });
+
+    it('does not write the linked phone or push name to application logs when ready', async () => {
+      const callbacks = await startAndCaptureCallbacks();
+      const logger = (service as unknown as { logger: { log: (...args: unknown[]) => void } }).logger;
+      const logSpy = jest.spyOn(logger, 'log');
+
+      callbacks.onReady!('628123', 'Alice');
+      await flush();
+
+      const serializedCalls = JSON.stringify(logSpy.mock.calls);
+      expect(serializedCalls).not.toContain('628123');
+      expect(serializedCalls).not.toContain('Alice');
+      expect(logSpy).toHaveBeenCalledWith('Session ready', {
+        sessionId: 'sess-uuid-1',
+        action: 'ready',
+      });
     });
 
     it('dispatches session.disconnected with the reason when the engine disconnects', async () => {
