@@ -419,6 +419,11 @@ export interface EngineEventCallbacks {
    * recoverable and triggers reconnection.
    */
   onError?: (reason: string) => void;
+  /**
+   * The engine's live bridge stopped answering while its cached status still looked ready.
+   * SessionService must force-kill this engine generation and reconnect it; graceful destroy is unsafe.
+   */
+  onUnresponsive?: (reason: string) => void;
 }
 
 export interface IWhatsAppEngine {
@@ -447,6 +452,11 @@ export interface IWhatsAppEngine {
    * Engines that cannot guarantee that contract must leave this capability undefined.
    */
   sendTransientTextMessage?(chatId: string, text: string): Promise<MessageResult>;
+  /**
+   * Actively verify the private transient transport against the live engine bridge. Implementations
+   * must be timeout-bounded and fail closed; method presence or cached READY state is not sufficient.
+   */
+  probeTransientTextCapability?(): Promise<boolean>;
   sendImageMessage(chatId: string, media: MediaInput): Promise<MessageResult>;
   sendVideoMessage(chatId: string, media: MediaInput): Promise<MessageResult>;
   sendAudioMessage(chatId: string, media: MediaInput): Promise<MessageResult>;

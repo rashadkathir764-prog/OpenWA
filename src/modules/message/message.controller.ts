@@ -84,8 +84,9 @@ export class MessageController {
   @ApiOperation({ summary: 'Send a short individual text without persistence or event fan-out' })
   @ApiParam({ name: 'sessionId', description: 'Session ID' })
   @ApiResponse({ status: 201, description: 'Transient message accepted by the WhatsApp engine' })
-  @ApiResponse({ status: 400, description: 'Session not active or invalid individual recipient' })
+  @ApiResponse({ status: 400, description: 'Invalid individual recipient or request body' })
   @ApiResponse({ status: 403, description: 'Dedicated transient sender role required' })
+  @ApiResponse({ status: 503, description: 'Transient transport unavailable, busy, or timed out' })
   async sendTransientText(
     @Param('sessionId') sessionId: string,
     @Body() dto: SendTransientTextDto,

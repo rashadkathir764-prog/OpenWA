@@ -24,8 +24,24 @@ Transient sends require the engine's explicit `sendTransientTextMessage`
 capability; there is no fallback to the ordinary sender. They do not create a
 message row or failure row and do not invoke plugins, hooks, webhooks, typing,
 or socket fan-out. The whatsapp-web.js implementation resolves a migrated
-`@c.us` recipient to its live `@lid` only for the duration of the call: it does
+`@c.us` recipient directly first, with link previews and `sendSeen` disabled.
+Only an explicit whatsapp-web.js `No LID for user` response enables one
+time-bounded `@lid` resolution and retry. The fallback is call-local: it does
 not populate the ordinary recipient cache or `lid_mappings` table.
+
+Each session admits only one transient send at a time. A second concurrent
+request returns `503` instead of waiting behind a possibly wedged Chromium
+operation. The complete engine operation has a 10 second wall-clock deadline,
+leaving headroom beneath Aarast's 15 second caller deadline; unavailable,
+not-ready, busy, and timed-out transport states return `503` and never fall
+back to the persistent message sender.
+
+Because whatsapp-web.js calls cannot be cancelled at the Promise boundary, a
+send timeout is delivery-uncertain. Its suppression claim is extended to a
+bounded ten-minute HMAC-only tombstone (covering the observed six-minute ghost
+tail and recovery headroom), so a late outbound echo cannot persist OTP text.
+The extension adds no claim and stores no recipient or plaintext; it consumes
+the existing bounded registry slot and expires automatically.
 
 A short-lived in-memory HMAC registry consumes the matching outbound engine
 echo before ordinary persistence/event handling. Its fingerprint is scoped by
@@ -33,9 +49,21 @@ session and exact message text rather than recipient ID, because WhatsApp may
 rewrite the echo target from `@c.us` to `@lid`. Multiple matching claims are
 counted independently. The registry stores no raw recipient or message body.
 
-`otp-readiness` fails closed unless the linked live engine exposes the dedicated
-capability. A new engine adapter must implement and privacy-test this capability
-before it can carry Aarast OTP traffic.
+`otp-readiness` does not trust the stored session status or method presence. It
+first requires both the durable row and the exact live engine generation to be
+`READY`, with no stop or recovery in progress, then runs an asynchronous probe
+through the live Chromium bridge with a 1.5 second engine deadline and a 2
+second service-level safety bound (both below Aarast's 2.5 second readiness
+caller). A legitimate initializing/stopping generation simply returns
+`ready=false`; it is not killed. Any false probe result, error, or timeout also
+returns `ready=false` and `transientText=false`. A ghost runtime is removed from
+the live engine registry and its own Chromium force-kill starts before any
+database write. Reconnect is scheduled only after force teardown proves the old
+generation was reaped; a failed or timed-out teardown keeps both automatic
+reconnect and manual start blocked until process restart. The regular graceful
+destroy path is not used. A new engine adapter must implement and privacy-test
+both the transient sender and active probe before it can carry Aarast OTP
+traffic.
 
 The registry is intentionally process-local. Run one OpenWA replica for the
 single OTP session. Do not scale this transport horizontally without replacing

@@ -23,6 +23,7 @@ import { userPart } from '../../engine/identity/wa-id';
 import { resolveFeatureFlags } from '../../config/feature-flags';
 import { LidMappingStoreService } from '../../engine/identity/lid-mapping-store.service';
 import { TransientMessageRegistry } from '../session/transient-message-registry.service';
+import { TransientTransportUnavailableError } from '../../common/errors/transient-transport-unavailable.error';
 
 export interface GetMessagesOptions {
   chatId?: string;
@@ -35,6 +36,9 @@ export interface GetMessagesOptions {
 @Injectable()
 export class MessageService {
   private readonly logger = createLogger('MessageService');
+  // A ghost Chromium call is non-cancellable until SessionService SIGKILLs that engine generation.
+  // Admit only one transient send per session so repeated OTP taps cannot build an unbounded waiter pile.
+  private readonly transientSendsInFlight = new Set<string>();
 
   constructor(
     @InjectRepository(Message, 'data')
@@ -87,18 +91,39 @@ export class MessageService {
    * echo can be suppressed even if it races ahead of the resolved send promise.
    */
   async sendTransientText(sessionId: string, dto: SendTransientTextDto): Promise<MessageResponseDto> {
-    const engine = this.getEngine(sessionId);
-    if (typeof engine.sendTransientTextMessage !== 'function') {
+    if (this.transientSendsInFlight.has(sessionId)) {
+      throw new ServiceUnavailableException('Transient text transport is busy; retry shortly');
+    }
+
+    const engine = this.sessionService.getEngine(sessionId);
+    if (!engine || typeof engine.sendTransientTextMessage !== 'function') {
       throw new ServiceUnavailableException('Transient text sending is unavailable');
     }
-    const claim = this.transientMessageRegistry.reserve(sessionId, dto.text);
+
+    this.transientSendsInFlight.add(sessionId);
+    let claim: ReturnType<TransientMessageRegistry['reserve']> | undefined;
 
     try {
+      claim = this.transientMessageRegistry.reserve(sessionId, dto.text);
       const result = await engine.sendTransientTextMessage(dto.chatId, dto.text);
       return { messageId: result.id, timestamp: result.timestamp };
     } catch (error) {
-      this.transientMessageRegistry.cancel(claim);
-      throw this.toClientFacingError(error);
+      // sendMessage cannot be cancelled at the Promise boundary. On a send/retry timeout the engine
+      // may have accepted the OTP and emit its message_create echo late, so retain the HMAC claim as
+      // a suppression tombstone until its TTL expires. Cancelling it here could persist plaintext OTP.
+      const deliveryUncertain = error instanceof TransientTransportUnavailableError && error.deliveryUncertain;
+      if (claim) {
+        if (deliveryUncertain) {
+          this.transientMessageRegistry.retainUncertain(claim);
+        } else {
+          this.transientMessageRegistry.cancel(claim);
+        }
+      }
+      // This is a private machine endpoint. Never leak CDP, recipient, or wwjs internals; every engine
+      // failure is retryable/unavailable from Aarast's perspective and maps to the same generic 503.
+      throw new ServiceUnavailableException('Transient text transport is temporarily unavailable');
+    } finally {
+      this.transientSendsInFlight.delete(sessionId);
     }
   }
 

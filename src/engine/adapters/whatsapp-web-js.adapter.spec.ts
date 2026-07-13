@@ -667,16 +667,83 @@ describe('WhatsAppWebJsAdapter.forceDestroy (recover a wedged session, #351)', (
     expect(adapter.getStatus()).toBe(EngineStatus.DISCONNECTED);
   });
 
-  it('still completes when the process handle is gone and destroy() rejects (best-effort)', async () => {
+  it('rejects when the process handle is absent and destroy() cannot prove cleanup', async () => {
     const adapter = newAdapter();
     setClient(adapter, {
       pupBrowser: { process: () => null },
       destroy: jest.fn().mockRejectedValue(new Error('wedged')),
     });
 
-    await expect(adapter.forceDestroy()).resolves.toBeUndefined();
+    await expect(adapter.forceDestroy()).rejects.toThrow(/failed to prove force-destroy/i);
     expect(getClient(adapter)).toBeNull();
     expect(adapter.getStatus()).toBe(EngineStatus.DISCONNECTED);
+  });
+
+  it('accepts a delivered SIGKILL as reap proof even if client.destroy() then rejects', async () => {
+    const kill = jest.fn().mockReturnValue(true);
+    const adapter = newAdapter();
+    setClient(adapter, {
+      pupBrowser: { process: () => ({ kill }) },
+      destroy: jest.fn().mockRejectedValue(new Error('CDP already closed')),
+    });
+
+    await expect(adapter.forceDestroy()).resolves.toBeUndefined();
+    expect(kill).toHaveBeenCalledWith('SIGKILL');
+    expect(getClient(adapter)).toBeNull();
+  });
+
+  it('returns promptly after an accepted SIGKILL even when client.destroy() never settles', async () => {
+    const kill = jest.fn().mockReturnValue(true);
+    const destroy = jest.fn(() => new Promise<void>(() => undefined));
+    const adapter = newAdapter();
+    setClient(adapter, { pupBrowser: { process: () => ({ kill }) }, destroy });
+
+    await expect(adapter.forceDestroy()).resolves.toBeUndefined();
+
+    expect(kill).toHaveBeenCalledWith('SIGKILL');
+    expect(destroy).toHaveBeenCalledTimes(1);
+    expect(getClient(adapter)).toBeNull();
+  });
+
+  it('rejects when SIGKILL is not accepted and client.destroy() also fails', async () => {
+    const kill = jest.fn().mockReturnValue(false);
+    const adapter = newAdapter();
+    setClient(adapter, {
+      pupBrowser: { process: () => ({ kill }) },
+      destroy: jest.fn().mockRejectedValue(new Error('CDP wedged')),
+    });
+
+    await expect(adapter.forceDestroy()).rejects.toThrow(/failed to prove force-destroy/i);
+    expect(kill).toHaveBeenCalledWith('SIGKILL');
+    expect(getClient(adapter)).toBeNull();
+  });
+
+  it('rejects when SIGKILL throws and client.destroy() also fails', async () => {
+    const kill = jest.fn(() => {
+      throw new Error('signal failed');
+    });
+    const adapter = newAdapter();
+    setClient(adapter, {
+      pupBrowser: { process: () => ({ kill }) },
+      destroy: jest.fn().mockRejectedValue(new Error('CDP wedged')),
+    });
+
+    await expect(adapter.forceDestroy()).rejects.toThrow(/failed to prove force-destroy/i);
+    expect(kill).toHaveBeenCalledWith('SIGKILL');
+    expect(getClient(adapter)).toBeNull();
+  });
+
+  it('treats an exited browser process as reap proof without waiting for client.destroy()', async () => {
+    const destroy = jest.fn(() => new Promise<void>(() => undefined));
+    const adapter = newAdapter();
+    setClient(adapter, {
+      pupBrowser: { process: () => ({ exitCode: 137, kill: jest.fn() }) },
+      destroy,
+    });
+
+    await expect(adapter.forceDestroy()).resolves.toBeUndefined();
+    expect(destroy).toHaveBeenCalledTimes(1);
+    expect(getClient(adapter)).toBeNull();
   });
 
   it('is a no-op when there is no client', async () => {
@@ -1673,7 +1740,7 @@ describe('LID mapping persistence to LidMappingStore (#583 R3)', () => {
     expect(remember).toHaveBeenCalledWith('159442138038327', '529934031058', 's1');
   });
 
-  it('sends transient text to a resolved @lid without caching or persisting the recipient mapping', async () => {
+  it('sends transient text directly to @c.us without caching or persisting the recipient mapping', async () => {
     const remember = jest.fn().mockResolvedValue(undefined);
     const getNumberId = jest.fn().mockResolvedValue({ _serialized: '159442138038327@lid' });
     const sendMessage = jest.fn().mockResolvedValue(sentMessage);
@@ -1681,7 +1748,35 @@ describe('LID mapping persistence to LidMappingStore (#583 R3)', () => {
 
     await adapter.sendTransientTextMessage('529934031058@c.us', 'رمز التحقق 123456');
 
-    expect(sendMessage).toHaveBeenCalledWith('159442138038327@lid', 'رمز التحقق 123456');
+    expect(sendMessage).toHaveBeenCalledWith('529934031058@c.us', 'رمز التحقق 123456', {
+      linkPreview: false,
+      sendSeen: false,
+    });
+    expect(getNumberId).not.toHaveBeenCalled();
+    expect(remember).not.toHaveBeenCalled();
+    expect((adapter as unknown as { resolvedSendIds: Map<string, string> }).resolvedSendIds.size).toBe(0);
+  });
+
+  it('resolves a transient recipient only after No LID for user and retries once without retention', async () => {
+    const remember = jest.fn().mockResolvedValue(undefined);
+    const getNumberId = jest.fn().mockResolvedValue({ _serialized: '159442138038327@lid' });
+    const sendMessage = jest
+      .fn()
+      .mockRejectedValueOnce(new Error('No LID for user'))
+      .mockResolvedValueOnce(sentMessage);
+    const adapter = readyWithStore({ getNumberId, sendMessage }, makeStore(remember));
+
+    await adapter.sendTransientTextMessage('529934031058@c.us', 'رمز التحقق 123456');
+
+    expect(sendMessage).toHaveBeenNthCalledWith(1, '529934031058@c.us', 'رمز التحقق 123456', {
+      linkPreview: false,
+      sendSeen: false,
+    });
+    expect(sendMessage).toHaveBeenNthCalledWith(2, '159442138038327@lid', 'رمز التحقق 123456', {
+      linkPreview: false,
+      sendSeen: false,
+    });
+    expect(getNumberId).toHaveBeenCalledTimes(1);
     expect(remember).not.toHaveBeenCalled();
     expect((adapter as unknown as { resolvedSendIds: Map<string, string> }).resolvedSendIds.size).toBe(0);
   });
@@ -1701,6 +1796,76 @@ describe('LID mapping persistence to LidMappingStore (#583 R3)', () => {
     await expect(
       readyWithStore({ getNumberId, sendMessage }, makeStore(remember)).sendTextMessage('529934031058@c.us', 'hi'),
     ).resolves.toBeDefined();
+  });
+});
+
+describe('WhatsAppWebJsAdapter transient OTP liveness and deadlines', () => {
+  const makeReady = (client: unknown, onUnresponsive = jest.fn()): WhatsAppWebJsAdapter => {
+    const adapter = new WhatsAppWebJsAdapter({ sessionId: 'otp', sessionDataPath: './data/sessions', puppeteer: {} });
+    (adapter as unknown as { status: EngineStatus }).status = EngineStatus.READY;
+    (adapter as unknown as { client: unknown }).client = client;
+    (adapter as unknown as { callbacks: { onUnresponsive: (reason: string) => void } }).callbacks = {
+      onUnresponsive,
+    };
+    return adapter;
+  };
+
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  it('probes the live Chromium bridge asynchronously instead of trusting the cached READY status', async () => {
+    const getState = jest.fn().mockResolvedValue(WAState.CONNECTED);
+    const adapter = makeReady({ getState });
+
+    await expect(adapter.probeTransientTextCapability()).resolves.toBe(true);
+    expect(getState).toHaveBeenCalledTimes(1);
+  });
+
+  it('fails the capability probe closed and reports a hanging Chromium bridge as unresponsive', async () => {
+    jest.useFakeTimers();
+    const onUnresponsive = jest.fn();
+    const adapter = makeReady({ getState: jest.fn(() => new Promise(() => undefined)) }, onUnresponsive);
+
+    const probe = adapter.probeTransientTextCapability();
+    await jest.advanceTimersByTimeAsync(2_000);
+
+    await expect(probe).resolves.toBe(false);
+    expect(onUnresponsive).toHaveBeenCalledTimes(1);
+    expect(adapter.getStatus()).toBe(EngineStatus.DISCONNECTED);
+  });
+
+  it('bounds a hung transient send below the backend deadline and marks the engine unresponsive', async () => {
+    jest.useFakeTimers();
+    const onUnresponsive = jest.fn();
+    const adapter = makeReady({ sendMessage: jest.fn(() => new Promise(() => undefined)) }, onUnresponsive);
+
+    const send = adapter.sendTransientTextMessage('967700000001@c.us', 'OTP 123456');
+    const settled = jest.fn();
+    void send.finally(settled).catch(() => undefined);
+    await jest.advanceTimersByTimeAsync(14_000);
+
+    expect(settled).toHaveBeenCalledTimes(1);
+    await expect(send).rejects.toThrow(/unavailable|timed out/i);
+    expect(onUnresponsive).toHaveBeenCalledTimes(1);
+    expect(adapter.getStatus()).toBe(EngineStatus.DISCONNECTED);
+  });
+
+  it('bounds the NoLid resolver and force-recovers instead of leaving getNumberId pending', async () => {
+    jest.useFakeTimers();
+    const onUnresponsive = jest.fn();
+    const sendMessage = jest.fn().mockRejectedValue(new Error('No LID for user'));
+    const getNumberId = jest.fn(() => new Promise(() => undefined));
+    const adapter = makeReady({ sendMessage, getNumberId }, onUnresponsive);
+
+    const send = adapter.sendTransientTextMessage('967700000001@c.us', 'OTP 123456');
+    const rejection = expect(send).rejects.toThrow(/unavailable|timed out/i);
+    await jest.advanceTimersByTimeAsync(3_000);
+
+    await rejection;
+    expect(getNumberId).toHaveBeenCalledTimes(1);
+    expect(sendMessage).toHaveBeenCalledTimes(1);
+    expect(onUnresponsive).toHaveBeenCalledTimes(1);
   });
 });
 

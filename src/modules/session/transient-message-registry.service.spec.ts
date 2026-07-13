@@ -1,5 +1,5 @@
 import { inspect } from 'util';
-import { TransientMessageRegistry } from './transient-message-registry.service';
+import { TRANSIENT_UNCERTAIN_CLAIM_TTL_MS, TransientMessageRegistry } from './transient-message-registry.service';
 
 describe('TransientMessageRegistry', () => {
   let registry: TransientMessageRegistry;
@@ -42,6 +42,24 @@ describe('TransientMessageRegistry', () => {
     const now = jest.spyOn(Date, 'now').mockReturnValue(1_000);
     registry.reserve('session-1', 'رمز 123456');
     now.mockReturnValue(31_001);
+
+    expect(registry.consume('session-1', 'رمز 123456')).toBe(false);
+  });
+
+  it('retains a delivery-uncertain HMAC tombstone beyond the ordinary 30 second echo window', () => {
+    const now = jest.spyOn(Date, 'now').mockReturnValue(1_000);
+    const claim = registry.reserve('session-1', 'رمز 123456');
+    registry.retainUncertain(claim);
+    now.mockReturnValue(1_000 + 6 * 60_000);
+
+    expect(registry.consume('session-1', 'رمز 123456')).toBe(true);
+  });
+
+  it('still expires a delivery-uncertain tombstone after its bounded ten minute window', () => {
+    const now = jest.spyOn(Date, 'now').mockReturnValue(1_000);
+    const claim = registry.reserve('session-1', 'رمز 123456');
+    registry.retainUncertain(claim);
+    now.mockReturnValue(1_001 + TRANSIENT_UNCERTAIN_CLAIM_TTL_MS);
 
     expect(registry.consume('session-1', 'رمز 123456')).toBe(false);
   });

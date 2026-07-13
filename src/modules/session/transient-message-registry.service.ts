@@ -6,6 +6,12 @@ export interface TransientMessageClaim {
   readonly fingerprint: string;
 }
 
+// The observed ghost Chromium call stayed unresolved for roughly six minutes. A delivery-uncertain
+// timeout therefore needs a longer HMAC-only tombstone than the ordinary 30s echo window. Ten minutes
+// covers that tail plus force-recovery/reconnect headroom while remaining bounded and below no user
+// data: the registry stores only a random claim id and keyed digest, never recipient or OTP plaintext.
+export const TRANSIENT_UNCERTAIN_CLAIM_TTL_MS = 10 * 60_000;
+
 interface PendingClaim {
   expiresAt: number;
 }
@@ -54,6 +60,16 @@ export class TransientMessageRegistry {
     if (!claims?.delete(claim.id)) return;
     this.pendingCount -= 1;
     if (claims.size === 0) this.pending.delete(claim.fingerprint);
+  }
+
+  /**
+   * Extend an existing claim after a non-cancellable send timeout. This does not add a new entry or
+   * increase capacity usage; it only keeps the HMAC tombstone alive long enough to consume a late echo.
+   */
+  retainUncertain(claim: TransientMessageClaim): void {
+    const pending = this.pending.get(claim.fingerprint)?.get(claim.id);
+    if (!pending) return;
+    pending.expiresAt = Math.max(pending.expiresAt, Date.now() + TRANSIENT_UNCERTAIN_CLAIM_TTL_MS);
   }
 
   private fingerprint(sessionId: string, text: string): string {

@@ -44,6 +44,7 @@ import { EngineNotSupportedError } from '../../common/errors/engine-not-supporte
 import { MessageNotFoundError } from '../../common/errors/message-not-found.error';
 import { ChannelNotFoundError } from '../../common/errors/channel-not-found.error';
 import { ChannelMediaNotSupportedError } from '../../common/errors/channel-media-not-supported.error';
+import { TransientTransportUnavailableError } from '../../common/errors/transient-transport-unavailable.error';
 import { loadRemoteMediaBuffer } from '../../common/media/load-remote-media';
 import {
   GroupChat,
@@ -232,6 +233,13 @@ export function isNoLidForUserError(err: unknown): boolean {
   return err instanceof Error && err.message.includes('No LID for user');
 }
 
+/** Must leave headroom beneath Aarast backend's 2.5s OpenWA readiness deadline. */
+export const TRANSIENT_CAPABILITY_PROBE_TIMEOUT_MS = 1_500;
+/** Must leave headroom beneath Aarast backend's 15s send deadline, including HTTP overhead. */
+export const TRANSIENT_SEND_DEADLINE_MS = 10_000;
+/** A NoLid fallback is exceptional and must never turn into the old multi-minute getNumberId hang. */
+export const TRANSIENT_LID_RESOLUTION_TIMEOUT_MS = 1_500;
+
 export class WhatsAppWebJsAdapter extends EventEmitter implements IWhatsAppEngine {
   private client: Client | null = null;
   private status: EngineStatus = EngineStatus.DISCONNECTED;
@@ -248,6 +256,9 @@ export class WhatsAppWebJsAdapter extends EventEmitter implements IWhatsAppEngin
   // Set once teardown begins so a late 'authenticated' can't resurrect a disconnecting adapter. Not
   // reset — an adapter is single-use after teardown (the session creates a fresh one to reconnect).
   private tearingDown = false;
+  // An unresponsive adapter generation is recovered exactly once. Multiple callers may observe the
+  // same CDP hang, but only the first may ask SessionService to SIGKILL/reconnect this Chromium.
+  private transientUnresponsiveReported = false;
 
   constructor(private readonly config: WhatsAppWebJsConfig) {
     super();
@@ -750,6 +761,76 @@ export class WhatsAppWebJsAdapter extends EventEmitter implements IWhatsAppEngin
     return hasWWebJS === true;
   }
 
+  /**
+   * Active, fail-closed liveness proof for the private transient sender. A cached READY enum proves
+   * only that a historical event fired; getState crosses the live Puppeteer/CDP bridge and therefore
+   * detects the observed "ghost Chromium" state. The deadline is intentionally below Aarast's 2.5s
+   * readiness timeout. A timeout/error or READY/CONNECTED mismatch retires this engine generation.
+   */
+  async probeTransientTextCapability(): Promise<boolean> {
+    if (this.status !== EngineStatus.READY || !this.client || this.tearingDown) {
+      return false;
+    }
+
+    try {
+      const state = await this.withTransientTimeout(
+        this.client.getState(),
+        TRANSIENT_CAPABILITY_PROBE_TIMEOUT_MS,
+        'capability probe',
+      );
+      if (state !== WAState.CONNECTED) {
+        this.reportTransientUnresponsive('Transient capability probe reported a disconnected runtime');
+        return false;
+      }
+      return true;
+    } catch {
+      this.reportTransientUnresponsive('Transient capability probe failed or timed out');
+      return false;
+    }
+  }
+
+  /** Race one non-cancellable wwjs/CDP promise against a local wall-clock deadline. */
+  private async withTransientTimeout<T>(
+    operation: Promise<T>,
+    timeoutMs: number,
+    label: string,
+    deliveryUncertain = false,
+  ): Promise<T> {
+    // Promise.race cannot cancel its loser. Absorb a late rejection; SessionService force-kills the
+    // Chromium generation on timeout, which is the cancellation mechanism for the underlying call.
+    operation.catch(() => undefined);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        operation,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(
+            () => reject(new TransientTransportUnavailableError(`Transient ${label} timed out`, deliveryUncertain)),
+            Math.max(1, timeoutMs),
+          );
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  /** Mark this generation unhealthy and invoke the force-recovery callback exactly once. */
+  private reportTransientUnresponsive(reason: string): void {
+    if (this.transientUnresponsiveReported || this.tearingDown) return;
+    this.transientUnresponsiveReported = true;
+    if (this.status !== EngineStatus.DISCONNECTED) {
+      // Do not invoke onStateChanged here: it performs an asynchronous DB write in SessionService and
+      // could delay or later overwrite the safety-critical force-recovery lifecycle. The dedicated
+      // onUnresponsive callback owns persistence only after it has started reaping this Chromium.
+      this.status = EngineStatus.DISCONNECTED;
+      this.emit('stateChanged', EngineStatus.DISCONNECTED);
+    }
+    this.logger.warn('Transient WhatsApp runtime became unresponsive; requesting force recovery');
+    this.callbacks.onUnresponsive?.(reason);
+  }
+
   private setStatus(status: EngineStatus): void {
     this.status = status;
     this.callbacks.onStateChanged?.(status);
@@ -826,27 +907,64 @@ export class WhatsAppWebJsAdapter extends EventEmitter implements IWhatsAppEngin
   /**
    * Force-recover a wedged session: SIGKILL THIS client's own Chromium process directly (not a
    * process-wide `pkill`, which would also kill other sessions), then best-effort `client.destroy()`
-   * for the rest of the cleanup. Both steps are wrapped so a missing process handle or a hung destroy
-   * can't prevent the engine from being torn down and the status reset.
+   * for the rest of the cleanup. The method rejects if neither path proves teardown; SessionService
+   * then fails closed and never launches a replacement beside an unproven old Chromium generation.
    */
   async forceDestroy(): Promise<void> {
     const client = this.beginClientTeardown();
     if (!client) return;
 
+    let browserReapProven = false;
     try {
       // pupBrowser is the Puppeteer Browser; .process() is the Chromium ChildProcess (null if already gone).
-      const proc = (
-        client as unknown as { pupBrowser?: { process?: () => { kill?: (sig: string) => void } | null } }
-      ).pupBrowser?.process?.();
-      proc?.kill?.('SIGKILL');
+      const browser = (
+        client as unknown as {
+          pupBrowser?: {
+            process?: () => {
+              kill?: (sig: string) => boolean | void;
+              exitCode?: number | null;
+              signalCode?: string | null;
+            } | null;
+          };
+        }
+      ).pupBrowser;
+      if (typeof browser?.process === 'function') {
+        const proc = browser.process();
+        if (proc && (typeof proc.exitCode === 'number' || typeof proc.signalCode === 'string')) {
+          browserReapProven = true;
+        } else if (proc?.kill) {
+          // Only an explicit `true` is proof that Node delivered SIGKILL. Narrow legacy fakes may
+          // return void; those fall back to an awaited client.destroy() rather than creating false
+          // confidence.
+          browserReapProven = proc.kill('SIGKILL') === true;
+        }
+      }
     } catch (err) {
       this.logger.warn('forceDestroy: failed to kill the browser process', { error: String(err) });
+    }
+
+    if (browserReapProven) {
+      // SIGKILL delivery is the process-level reap proof. Start whatsapp-web.js cleanup as a detached,
+      // absorbed best-effort task, but never wait on its CDP-facing Promise: that exact Promise can hang
+      // forever in the ghost state even though the OS process is already down.
+      try {
+        void client.destroy().catch(err =>
+          this.logger.warn('forceDestroy: client.destroy() failed after SIGKILL (continuing)', {
+            error: String(err),
+          }),
+        );
+      } catch (err) {
+        this.logger.warn('forceDestroy: client.destroy() threw after SIGKILL (continuing)', { error: String(err) });
+      }
+      this.finishClientTeardown(client);
+      return;
     }
 
     try {
       await client.destroy();
     } catch (err) {
-      this.logger.warn('forceDestroy: client.destroy() failed after the kill (continuing)', { error: String(err) });
+      this.logger.warn('forceDestroy: client.destroy() failed without SIGKILL proof', { error: String(err) });
+      throw new Error('Failed to prove force-destroy of browser resources', { cause: err });
     } finally {
       this.finishClientTeardown(client);
     }
@@ -976,24 +1094,48 @@ export class WhatsAppWebJsAdapter extends EventEmitter implements IWhatsAppEngin
       throw new Error('Transient text only supports individual @c.us recipients');
     }
 
-    const resolveWithoutRetention = async (): Promise<string> => {
-      try {
-        return (await this.getNumberId(chatId)) ?? chatId;
-      } catch {
-        return chatId;
-      }
-    };
+    const deadlineAt = Date.now() + TRANSIENT_SEND_DEADLINE_MS;
+    const remainingMs = (): number => Math.max(1, deadlineAt - Date.now());
+    const sendOptions = { linkPreview: false, sendSeen: false } as const;
+    const send = (to: string) =>
+      this.withTransientTimeout(this.client!.sendMessage(to, text, sendOptions), remainingMs(), 'send', true);
 
-    const send = (to: string) => this.client!.sendMessage(to, text);
-    const to = await resolveWithoutRetention();
-    let msg;
+    let msg: Awaited<ReturnType<Client['sendMessage']>>;
     try {
-      msg = await send(to);
+      // Most recipients work directly as @c.us. Do not run getNumberId pre-flight: in the observed
+      // ghost runtime both getNumberId and sendMessage wedged for minutes, and the lookup also retains
+      // avoidable recipient activity. Resolve only when wwjs explicitly returns NoLid.
+      msg = await send(chatId);
     } catch (error) {
+      if (error instanceof TransientTransportUnavailableError) {
+        this.reportTransientUnresponsive('Transient send timed out');
+        throw error;
+      }
       if (!isNoLidForUserError(error)) throw error;
-      const fresh = await resolveWithoutRetention();
-      if (fresh === to) throw error;
-      msg = await send(fresh);
+
+      let fresh: string;
+      try {
+        const wid = await this.withTransientTimeout(
+          this.getNumberId(chatId),
+          Math.min(TRANSIENT_LID_RESOLUTION_TIMEOUT_MS, remainingMs()),
+          'NoLid resolution',
+        );
+        fresh = wid ?? chatId;
+      } catch {
+        const unavailable = new TransientTransportUnavailableError('Transient NoLid resolution is unavailable');
+        this.reportTransientUnresponsive('Transient NoLid resolution failed or timed out');
+        throw unavailable;
+      }
+
+      if (fresh === chatId) throw error;
+      try {
+        msg = await send(fresh);
+      } catch (retryError) {
+        if (retryError instanceof TransientTransportUnavailableError) {
+          this.reportTransientUnresponsive('Transient retry timed out');
+        }
+        throw retryError;
+      }
     }
 
     return {

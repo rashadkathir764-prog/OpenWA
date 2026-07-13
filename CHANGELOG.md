@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Aarast transient OTP readiness now detects and recovers ghost Chromium sessions.** The private
+  readiness route actively probes the live whatsapp-web.js/CDP bridge instead of trusting a stale
+  `READY` event, with a 1.5s engine deadline and 2s service guard. A failed/hung probe or timed-out
+  transient send evicts that engine generation and starts force-killing its own Chromium before any
+  database write. Reconnect/manual start remain fail-closed unless teardown proves the old generation
+  was reaped; an initializing/stopping generation reports unavailable without being killed.
+  Transient sends now try the private `@c.us` target directly with `sendSeen` and link previews disabled,
+  perform a bounded call-local LID lookup only after `No LID for user`, enforce a 10s total deadline,
+  reject concurrent sends per session, and map unavailable transport states to HTTP 503. A timed-out
+  non-cancellable send retains a bounded ten-minute HMAC-only suppression tombstone so an observed
+  multi-minute late engine echo cannot persist OTP plaintext.
 
 ## [0.8.16] - 2026-07-12
 
