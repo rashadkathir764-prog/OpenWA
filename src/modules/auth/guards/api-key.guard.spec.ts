@@ -189,6 +189,29 @@ describe('ApiKeyGuard', () => {
     await expect(guard.canActivate(context)).rejects.toThrow(ForbiddenException);
   });
 
+  it('denies a transient sender key on an ordinary authenticated route without role metadata', async () => {
+    reflector.getAllAndOverride.mockReturnValueOnce(false).mockReturnValueOnce(undefined);
+    (authService.validateApiKey as jest.Mock).mockResolvedValue(
+      createMockApiKey({ role: ApiKeyRole.TRANSIENT_SENDER }),
+    );
+
+    const context = createMockContext({ 'x-api-key': 'transient-key' });
+
+    await expect(guard.canActivate(context)).rejects.toThrow(ForbiddenException);
+  });
+
+  it('allows a transient sender key on its explicitly scoped route', async () => {
+    reflector.getAllAndOverride.mockReturnValueOnce(false).mockReturnValueOnce(ApiKeyRole.TRANSIENT_SENDER);
+    (authService.validateApiKey as jest.Mock).mockResolvedValue(
+      createMockApiKey({ role: ApiKeyRole.TRANSIENT_SENDER }),
+    );
+    (authService.hasPermission as jest.Mock).mockReturnValue(true);
+
+    const context = createMockContext({ 'x-api-key': 'transient-key' });
+
+    await expect(guard.canActivate(context)).resolves.toBe(true);
+  });
+
   it('should pass session ID from route params to validateApiKey', async () => {
     reflector.getAllAndOverride.mockReturnValueOnce(false).mockReturnValueOnce(undefined);
 

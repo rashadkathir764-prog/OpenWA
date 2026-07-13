@@ -9,6 +9,7 @@ import {
   IsArray,
   ArrayMaxSize,
   IsBoolean,
+  Matches,
 } from 'class-validator';
 
 const MENTIONS_DESCRIPTION =
@@ -40,6 +41,29 @@ export class SendTextMessageDto {
   @IsString({ each: true })
   @MaxLength(64, { each: true })
   mentions?: string[];
+}
+
+/**
+ * Narrow machine-to-machine send contract for OTP delivery. It deliberately excludes groups,
+ * broadcasts, mentions, media and every other general messaging capability.
+ */
+export class SendTransientTextDto {
+  @ApiProperty({
+    description: 'Individual WhatsApp recipient in neutral phone@c.us form',
+    example: '967700000001@c.us',
+  })
+  @IsString()
+  @Matches(/^[1-9]\d{7,14}@c\.us$/)
+  chatId: string;
+
+  @ApiProperty({
+    description: 'Transient text that is sent without persistence, hooks, webhooks or socket events',
+    maxLength: 512,
+  })
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(512)
+  text: string;
 }
 
 export class SendMediaMessageDto {

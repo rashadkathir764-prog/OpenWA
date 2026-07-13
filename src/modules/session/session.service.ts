@@ -45,6 +45,7 @@ import {
   deliveryStatusToAck,
   ackStatusTransitionFrom,
 } from '../message/message-status.util';
+import { TransientMessageRegistry } from './transient-message-registry.service';
 
 interface ReconnectState {
   attempts: number;
@@ -60,6 +61,9 @@ const RECONNECT_BASE_DELAY_MIN_MS = 1000;
 const RECONNECT_BASE_DELAY_MAX_MS = 300_000;
 const RECONNECT_MAX_ATTEMPTS_CAP = 20;
 const RECONNECT_DELAY_CAP_MS = 3_600_000;
+// Aarast's backend gives this endpoint 2.5s. Keep a defensive bound here even if a future engine
+// implementation forgets to bound its own active capability probe.
+const OTP_READINESS_PROBE_TIMEOUT_MS = 2_000;
 /**
  * Delay before retrying an ack UPDATE that matched 0 rows. A fast delivered/read ack can arrive before
  * the send's 2nd save (which writes waMessageId) has committed, so the first UPDATE finds no row. One
@@ -142,6 +146,11 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
   // awaits and destroys any engine it just created; start() clears it (intentional restart).
   private stoppingSessions: Set<string> = new Set();
 
+  // A ghost engine has been evicted but its forceDestroy is still in progress. Keep a separate
+  // reservation because engines.has(id) is intentionally false during that window; without it a
+  // manual start could launch a second Chromium against the same LocalAuth directory.
+  private recoveringSessions: Set<string> = new Set();
+
   // Sessions whose engine is mid-initialization (a start() is in flight). Reserved synchronously
   // in start() so a near-simultaneous second start() can't pass the engines.has() check during the
   // awaited hook and orphan an engine the lifecycle could never destroy.
@@ -163,6 +172,7 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
     private readonly eventsGateway: EventsGateway,
     private readonly webhookService: WebhookService,
     private readonly hookManager: HookManager,
+    private readonly transientMessageRegistry: TransientMessageRegistry,
     @Optional()
     private readonly configService?: ConfigService,
     // Shared lid<->phone table (global). Used to persist an inbound @lid sender's resolved phone so
@@ -263,15 +273,16 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
 
   /**
    * Run an engine teardown (destroy/disconnect), isolating + time-bounding failures so a stuck
-   * Chromium/socket can neither hang nor abort the caller. Always resolves — the caller is then free
-   * to reconcile the engines Map and proceed with DB cleanup regardless of teardown outcome.
+   * Chromium/socket can neither hang nor abort the caller. The boolean result lets safety-critical
+   * recovery paths fail closed instead of launching a replacement beside an engine that was not
+   * proven reaped; ordinary stop/delete callers may keep their existing best-effort behaviour.
    */
   private async teardownEngineSafely(
     sessionId: string,
     engine: IWhatsAppEngine,
     teardown: (e: IWhatsAppEngine) => Promise<void>,
     label: 'destroy' | 'disconnect' | 'force-destroy',
-  ): Promise<void> {
+  ): Promise<boolean> {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       await Promise.race([
@@ -280,11 +291,13 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
           timer = setTimeout(() => reject(new Error(`engine.${label}() timed out`)), 10_000);
         }),
       ]);
+      return true;
     } catch (err) {
       this.logger.error(`Failed to ${label} engine for session ${sessionId}`, String(err), {
         sessionId,
         action: `engine_${label}_failed`,
       });
+      return false;
     } finally {
       if (timer) clearTimeout(timer);
     }
@@ -300,6 +313,80 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
   private evictAndForceDestroy(id: string, engine: IWhatsAppEngine): void {
     this.engines.delete(id);
     void this.teardownEngineSafely(id, engine, e => e.forceDestroy(), 'force-destroy');
+  }
+
+  /**
+   * Recover a ghost engine generation. This path is deliberately distinct from onDisconnected:
+   * remove the generation first, SIGKILL its own browser, and only then schedule reconnect. A normal
+   * graceful destroy can itself hang on the broken CDP bridge and must never be used here.
+   */
+  private recoverUnresponsiveEngine(id: string, session: Session, engine: IWhatsAppEngine, reason: string): void {
+    if (!this.isLiveEngine(id, engine)) return;
+
+    this.recoveringSessions.add(id);
+    this.engines.delete(id);
+    const reconnectState = this.reconnectStates.get(id);
+    if (reconnectState?.timer) {
+      clearTimeout(reconnectState.timer);
+      reconnectState.timer = null;
+    }
+
+    // Start the OS-level reap immediately. In particular, do not put a database write in front of
+    // this call: a stalled repository must never leave a known ghost Chromium alive for longer.
+    const forceTeardown = this.teardownEngineSafely(id, engine, e => e.forceDestroy(), 'force-destroy');
+
+    this.logger.warn('Session engine became unresponsive; force-killing before reconnect', {
+      sessionId: id,
+      action: 'engine_unresponsive',
+    });
+    void this.webhookService.dispatch(id, 'session.disconnected', { sessionId: id, reason });
+    this.eventsGateway.emitSessionDisconnected(id, { reason });
+    void this.hookManager.execute('session:disconnected', { reason }, { sessionId: id, source: 'Engine' });
+
+    void (async () => {
+      let engineReaped = false;
+      try {
+        engineReaped = await forceTeardown;
+        if (!engineReaped) {
+          // A replacement Chromium must never share a LocalAuth directory with a generation whose
+          // teardown failed or timed out. Keep recoveringSessions reserved until process restart and
+          // expose a durable terminal state on a best-effort basis for operator visibility.
+          this.sessionErrors.set(id, 'The WhatsApp runtime could not be safely terminated');
+          void this.updateStatus(id, SessionStatus.FAILED).catch(() => undefined);
+          this.logger.error('Unresponsive engine teardown was not proven; reconnect remains blocked', undefined, {
+            sessionId: id,
+            action: 'engine_unresponsive_reap_unproven',
+          });
+          return;
+        }
+
+        // Persist only after the old process is proven down. If this write stalls, recovery stays
+        // reserved and no replacement engine can start while the durable state is ambiguous.
+        await this.updateStatus(id, SessionStatus.DISCONNECTED);
+        if (this.stoppingSessions.has(id) || this.shutdownService?.isShuttingDown()) return;
+
+        // delete() may have removed the row and already cleared stoppingSessions while forceDestroy
+        // was pending. Re-check the durable row before scheduling; never resurrect a deleted session.
+        let retired: boolean;
+        try {
+          retired = await this.isSessionRetired(id);
+        } catch {
+          // A transient DB error is not proof of deletion. Schedule the normal backoff; executeReconnect
+          // performs the same durable preflight again before it is allowed to create a new engine.
+          retired = false;
+        }
+        if (!retired) this.scheduleReconnect(id, session);
+      } finally {
+        // A failed/timed-out force teardown deliberately leaves the reservation in place. Clearing it
+        // would let a manual start launch a second Chromium beside the unproven old generation.
+        if (engineReaped) this.recoveringSessions.delete(id);
+      }
+    })().catch(error =>
+      this.logger.error('Unexpected error while recovering an unresponsive engine', String(error), {
+        sessionId: id,
+        action: 'engine_unresponsive_recovery_failed',
+      }),
+    );
   }
 
   async create(dto: CreateSessionDto): Promise<Session> {
@@ -464,6 +551,9 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
     // start() calls can't both pass the check and orphan an engine — the has() -> engines.set()
     // window spans the awaited hook below. The second caller is rejected; the finally clears the
     // reservation on success AND failure so a failed start never wedges at "already starting".
+    if (this.recoveringSessions.has(id)) {
+      throw new BadRequestException('Session recovery is in progress; retry shortly');
+    }
     if (this.engines.has(id)) {
       throw new BadRequestException('Session is already started');
     }
@@ -695,10 +785,10 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
       },
       onReady: (phone: string, pushName: string): void => {
         if (!this.isLiveEngine(id, engine)) return;
-        this.logger.log(`Session ready: ${phone}`, {
+        // The linked phone and push name are required for the authenticated event and persisted
+        // session state, but they are account PII and must never be copied into application logs.
+        this.logger.log('Session ready', {
           sessionId: id,
-          phone,
-          pushName,
           action: 'ready',
         });
 
@@ -905,6 +995,13 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
           return;
         }
 
+        // A transient machine send reserves this exact fingerprint before calling the engine. Consume
+        // it before any logging/activity write/plugin/webhook/socket work so OTP recipient and text do
+        // not escape through the ordinary message_create lifecycle, even when the echo races the send.
+        if (this.transientMessageRegistry.consume(id, message.body)) {
+          return;
+        }
+
         this.logger.debug(`Message sent to ${message.to}`, {
           sessionId: id,
           messageId: message.id,
@@ -1100,6 +1197,11 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
 
         // Attempt to reconnect
         this.scheduleReconnect(id, session);
+      },
+      onUnresponsive: (reason: string): void => {
+        // A dedicated callback prevents this from falling through the ordinary graceful-disconnect
+        // lifecycle. Identity gating also collapses duplicate timeout reports from concurrent probes.
+        this.recoverUnresponsiveEngine(id, session, engine, reason);
       },
       onStateChanged: (engineState: EngineStatus): void => {
         if (!this.isLiveEngine(id, engine)) return;
@@ -1323,6 +1425,23 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
     if (this.stoppingSessions.has(id)) {
       return;
     }
+    // A reconnect timer can outlive delete() after its short stoppingSessions mark is cleared. Check
+    // the durable row before creating Chromium so a deleted session is never briefly resurrected.
+    try {
+      if ((await this.sessionRepository.findOne({ where: { id } })) == null) {
+        if (this.reconnectStates.get(id) === state) this.reconnectStates.delete(id);
+        return;
+      }
+    } catch {
+      // Fail closed on a DB outage and retry through the existing bounded backoff rather than launching
+      // a browser for a session whose existence cannot be proven.
+      if (this.reconnectStates.get(id) === state) this.scheduleReconnect(id, session);
+      return;
+    }
+    // start() may have cancelled/replaced this reconnect state while the durable preflight awaited the
+    // database. That manual generation now owns the session; the fired stale timer must not destroy it
+    // or initialize a competing Chromium against the same LocalAuth directory.
+    if (this.reconnectStates.get(id) !== state) return;
     try {
       // Clean up old engine. Time-bound the teardown: a wedged Chromium (the common reconnect
       // trigger) makes destroy() hang, and a raw await here would stall the reconnect forever —
@@ -1482,6 +1601,71 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
 
   getEngine(id: string): IWhatsAppEngine | undefined {
     return this.engines.get(id);
+  }
+
+  /** Synchronous eligibility check used before and after the asynchronous OTP liveness probe. */
+  private isOtpEngineGenerationReady(id: string, engine: IWhatsAppEngine): boolean {
+    if (this.engines.get(id) !== engine || this.stoppingSessions.has(id) || this.recoveringSessions.has(id)) {
+      return false;
+    }
+    try {
+      return engine.getStatus() === EngineStatus.READY;
+    } catch {
+      return false;
+    }
+  }
+
+  async getOtpReadiness(id: string): Promise<{ ready: boolean; transientText: boolean }> {
+    const session = await this.findOne(id);
+    const engine = this.engines.get(id);
+
+    // The database READY flag can outlive the browser generation. Conversely, an engine can be in a
+    // legitimate INITIALIZING/teardown transition while the row still says READY. Fail closed in those
+    // transitional states without force-killing them; only a generation that is READY at both layers
+    // is eligible for the active Chromium probe.
+    if (
+      session.status !== SessionStatus.READY ||
+      !engine ||
+      !this.isOtpEngineGenerationReady(id, engine) ||
+      typeof engine.sendTransientTextMessage !== 'function' ||
+      typeof engine.probeTransientTextCapability !== 'function'
+    ) {
+      return { ready: false, transientText: false };
+    }
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let live: boolean;
+    try {
+      live = await Promise.race([
+        engine.probeTransientTextCapability(),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(
+            () => reject(new Error('Transient capability probe exceeded readiness deadline')),
+            OTP_READINESS_PROBE_TIMEOUT_MS,
+          );
+          timer.unref?.();
+        }),
+      ]);
+    } catch {
+      live = false;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+
+    if (!live) {
+      // The whatsapp-web.js adapter normally reports through onUnresponsive itself. This defensive
+      // recovery covers a future/broken implementation whose probe hangs, rejects, or returns false
+      // without invoking the callback; identity gating makes the duplicate call harmless.
+      this.recoverUnresponsiveEngine(id, session, engine, 'Transient capability probe failed');
+      return { ready: false, transientText: false };
+    }
+
+    // The probe crosses an async boundary. A stop/recovery/replacement may have begun while it was in
+    // flight, so prove this exact generation is still READY before advertising send capability.
+    if (!this.isOtpEngineGenerationReady(id, engine)) {
+      return { ready: false, transientText: false };
+    }
+    return { ready: true, transientText: true };
   }
 
   /**

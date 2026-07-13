@@ -7,6 +7,7 @@ import { AuditAction } from '../audit/entities/audit-log.entity';
 import { SUBSCRIBABLE_EVENTS, buildRoomName } from './dto/ws-messages.dto';
 import type { WSClientMessage, WSErrorResponse, WSSubscribedResponse, WSEventMessage } from './dto/ws-messages.dto';
 import { WEBHOOK_RESERVED_EVENTS } from '../webhook/dto/webhook.dto';
+import { ApiKeyRole } from '../auth/entities/api-key.entity';
 
 describe('isSessionSubscriptionAllowed (WS session-scope enforcement)', () => {
   it('allows an unrestricted key (null allowedSessions) to subscribe to anything, including *', () => {
@@ -109,6 +110,21 @@ describe('EventsGateway connection auth + subscribe re-validation', () => {
     await gateway.handleConnection(asSocket(sock));
     expect(sock.disconnect).not.toHaveBeenCalled();
     expect(sock.data.rawApiKey).toBe('good');
+  });
+
+  it('rejects the machine-only transient sender role from the WebSocket surface', async () => {
+    authService.validateApiKey.mockResolvedValue({
+      id: 'otp-key',
+      name: 'Aarast OTP',
+      role: ApiKeyRole.TRANSIENT_SENDER,
+      allowedSessions: ['sess-1'],
+    });
+    const sock = makeSocket({ apiKey: 'transient-key' });
+
+    await gateway.handleConnection(asSocket(sock));
+
+    expect(sock.disconnect).toHaveBeenCalled();
+    expect(sock.data.rawApiKey).toBeUndefined();
   });
 
   it('re-validates on subscribe and disconnects a key revoked after connect', async () => {

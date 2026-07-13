@@ -17,6 +17,7 @@ import { WebhookService } from '../webhook/webhook.service';
 import { HookManager } from '../../core/hooks';
 import { IncomingMessage, EngineEventCallbacks, EngineStatus } from '../../engine/interfaces/whatsapp-engine.interface';
 import { BaileysSessionStore } from '../../engine/adapters/baileys-session-store';
+import { TransientMessageRegistry } from './transient-message-registry.service';
 
 function createMockSession(overrides: Partial<Session> = {}): Session {
   return {
@@ -47,6 +48,7 @@ describe('SessionService', () => {
   let hookManager: jest.Mocked<Partial<HookManager>>;
   let configService: jest.Mocked<Partial<ConfigService>>;
   let lidMappingStore: jest.Mocked<Partial<LidMappingStoreService>>;
+  let transientMessageRegistry: { consume: jest.Mock };
   let mockEngine: Record<string, jest.Mock>;
 
   beforeEach(async () => {
@@ -95,6 +97,7 @@ describe('SessionService', () => {
       destroy: jest.fn().mockResolvedValue(undefined),
       forceDestroy: jest.fn().mockResolvedValue(undefined),
       disconnect: jest.fn().mockResolvedValue(undefined),
+      getStatus: jest.fn().mockReturnValue(EngineStatus.READY),
       getQRCode: jest.fn().mockReturnValue(null),
       getGroups: jest.fn().mockResolvedValue([]),
       getChats: jest.fn().mockResolvedValue([]),
@@ -103,6 +106,8 @@ describe('SessionService', () => {
       deleteChat: jest.fn().mockResolvedValue(true),
       sendChatState: jest.fn().mockResolvedValue(undefined),
       resolveContactPhone: jest.fn().mockResolvedValue('628111222333'),
+      sendTransientTextMessage: jest.fn().mockResolvedValue({ id: 'wa-msg-1', timestamp: 1706868000 }),
+      probeTransientTextCapability: jest.fn().mockResolvedValue(true),
     };
 
     engineFactory = {
@@ -139,6 +144,7 @@ describe('SessionService', () => {
       getCached: jest.fn().mockReturnValue(undefined),
       lidsForPhone: jest.fn().mockReturnValue([]),
     };
+    transientMessageRegistry = { consume: jest.fn().mockReturnValue(false) };
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
@@ -161,6 +167,7 @@ describe('SessionService', () => {
         { provide: HookManager, useValue: hookManager },
         { provide: ConfigService, useValue: configService },
         { provide: LidMappingStoreService, useValue: lidMappingStore },
+        { provide: TransientMessageRegistry, useValue: transientMessageRegistry },
       ],
     }).compile();
 
@@ -182,6 +189,122 @@ describe('SessionService', () => {
       expect(good.destroy).toHaveBeenCalledTimes(1);
       expect(bad.destroy).toHaveBeenCalledTimes(1);
       expect(engines.size).toBe(0);
+    });
+  });
+
+  describe('getOtpReadiness', () => {
+    it('reports ready only when the durable session state is READY and its engine is loaded', async () => {
+      (repository.findOne as jest.Mock).mockResolvedValue(createMockSession({ status: SessionStatus.READY }));
+      (service as unknown as { engines: Map<string, unknown> }).engines.set('sess-uuid-1', mockEngine);
+
+      await expect(service.getOtpReadiness('sess-uuid-1')).resolves.toEqual({
+        ready: true,
+        transientText: true,
+      });
+    });
+
+    it('fails closed when either the durable state or live engine is absent', async () => {
+      (repository.findOne as jest.Mock).mockResolvedValue(createMockSession({ status: SessionStatus.READY }));
+      await expect(service.getOtpReadiness('sess-uuid-1')).resolves.toEqual({
+        ready: false,
+        transientText: false,
+      });
+
+      (repository.findOne as jest.Mock).mockResolvedValue(createMockSession({ status: SessionStatus.DISCONNECTED }));
+      (service as unknown as { engines: Map<string, unknown> }).engines.set('sess-uuid-1', mockEngine);
+      await expect(service.getOtpReadiness('sess-uuid-1')).resolves.toEqual({
+        ready: false,
+        transientText: false,
+      });
+    });
+
+    it('fails closed without force recovery when the row is READY but the engine is still INITIALIZING', async () => {
+      (repository.findOne as jest.Mock).mockResolvedValue(createMockSession({ status: SessionStatus.READY }));
+      mockEngine.getStatus.mockReturnValue(EngineStatus.INITIALIZING);
+      const engines = (service as unknown as { engines: Map<string, unknown> }).engines;
+      engines.set('sess-uuid-1', mockEngine);
+
+      await expect(service.getOtpReadiness('sess-uuid-1')).resolves.toEqual({
+        ready: false,
+        transientText: false,
+      });
+
+      expect(mockEngine.probeTransientTextCapability).not.toHaveBeenCalled();
+      expect(mockEngine.forceDestroy).not.toHaveBeenCalled();
+      expect(engines.get('sess-uuid-1')).toBe(mockEngine);
+    });
+
+    it.each(['stoppingSessions', 'recoveringSessions'] as const)(
+      'fails closed without probing while %s owns the lifecycle',
+      async lifecycleSet => {
+        (repository.findOne as jest.Mock).mockResolvedValue(createMockSession({ status: SessionStatus.READY }));
+        (service as unknown as { engines: Map<string, unknown> }).engines.set('sess-uuid-1', mockEngine);
+        (service as unknown as Record<typeof lifecycleSet, Set<string>>)[lifecycleSet].add('sess-uuid-1');
+
+        await expect(service.getOtpReadiness('sess-uuid-1')).resolves.toEqual({
+          ready: false,
+          transientText: false,
+        });
+
+        expect(mockEngine.probeTransientTextCapability).not.toHaveBeenCalled();
+        expect(mockEngine.forceDestroy).not.toHaveBeenCalled();
+      },
+    );
+
+    it('fails closed when the live engine lacks the dedicated transient sender capability', async () => {
+      (repository.findOne as jest.Mock).mockResolvedValue(createMockSession({ status: SessionStatus.READY }));
+      delete mockEngine.sendTransientTextMessage;
+      (service as unknown as { engines: Map<string, unknown> }).engines.set('sess-uuid-1', mockEngine);
+
+      await expect(service.getOtpReadiness('sess-uuid-1')).resolves.toEqual({
+        ready: false,
+        transientText: false,
+      });
+    });
+
+    it('fails closed and force-recovers when the asynchronous live capability probe reports false', async () => {
+      (repository.findOne as jest.Mock).mockResolvedValue(createMockSession({ status: SessionStatus.READY }));
+      (service as unknown as { engines: Map<string, unknown> }).engines.set('sess-uuid-1', mockEngine);
+
+      mockEngine.probeTransientTextCapability.mockResolvedValueOnce(false);
+      await expect(service.getOtpReadiness('sess-uuid-1')).resolves.toEqual({
+        ready: false,
+        transientText: false,
+      });
+      expect(mockEngine.forceDestroy).toHaveBeenCalledTimes(1);
+      expect((service as unknown as { engines: Map<string, unknown> }).engines.has('sess-uuid-1')).toBe(false);
+    });
+
+    it('fails closed and force-recovers when the asynchronous live capability probe rejects', async () => {
+      (repository.findOne as jest.Mock).mockResolvedValue(createMockSession({ status: SessionStatus.READY }));
+      (service as unknown as { engines: Map<string, unknown> }).engines.set('sess-uuid-1', mockEngine);
+
+      mockEngine.probeTransientTextCapability.mockRejectedValueOnce(new Error('CDP closed'));
+      await expect(service.getOtpReadiness('sess-uuid-1')).resolves.toEqual({
+        ready: false,
+        transientText: false,
+      });
+      expect(mockEngine.forceDestroy).toHaveBeenCalledTimes(1);
+      expect((service as unknown as { engines: Map<string, unknown> }).engines.has('sess-uuid-1')).toBe(false);
+    });
+
+    it('bounds a broken capability implementation below 2.5 seconds and force-kills the live engine', async () => {
+      jest.useFakeTimers();
+      try {
+        (repository.findOne as jest.Mock).mockResolvedValue(createMockSession({ status: SessionStatus.READY }));
+        mockEngine.probeTransientTextCapability.mockImplementationOnce(() => new Promise(() => undefined));
+        (service as unknown as { engines: Map<string, unknown> }).engines.set('sess-uuid-1', mockEngine);
+
+        const readiness = service.getOtpReadiness('sess-uuid-1');
+        await jest.advanceTimersByTimeAsync(2_400);
+
+        await expect(readiness).resolves.toEqual({ ready: false, transientText: false });
+        await Promise.resolve();
+        expect(mockEngine.forceDestroy).toHaveBeenCalledTimes(1);
+        expect((service as unknown as { engines: Map<string, unknown> }).engines.has('sess-uuid-1')).toBe(false);
+      } finally {
+        jest.useRealTimers();
+      }
     });
   });
 
@@ -619,6 +742,7 @@ describe('SessionService', () => {
       initializeEngine: (id: string, s: Session) => Promise<void>;
       executeReconnect: (id: string, s: Session, st: unknown) => Promise<void>;
       engines: Map<string, unknown>;
+      reconnectStates: Map<string, unknown>;
     }
     const intern = () => service as unknown as I;
     const flush = () => new Promise(resolve => setImmediate(resolve));
@@ -647,6 +771,7 @@ describe('SessionService', () => {
         .spyOn(service as unknown as { scheduleReconnect: () => void }, 'scheduleReconnect')
         .mockImplementation(() => undefined);
       const state = { attempts: 1, timer: null, maxAttempts: 5, baseDelay: 5000 };
+      intern().reconnectStates.set('sess-uuid-1', state);
 
       await intern().executeReconnect('sess-uuid-1', createMockSession(), state);
       await flush();
@@ -808,9 +933,17 @@ describe('SessionService', () => {
       executeReconnect: (id: string, session: Session, state: unknown) => Promise<void>;
       stoppingSessions: Set<string>;
       engines: Map<string, unknown>;
+      reconnectStates: Map<string, unknown>;
     }
     const internals = (): Internals => service as unknown as Internals;
     const reconnectState = { attempts: 1, timer: null, maxAttempts: 5, baseDelay: 5000 };
+
+    beforeEach(() => {
+      (repository.findOne as jest.Mock).mockResolvedValue(createMockSession());
+      reconnectState.attempts = 1;
+      reconnectState.timer = null;
+      internals().reconnectStates.set('sess-uuid-1', reconnectState);
+    });
 
     it('does not create an engine when the session was already stopped (early guard)', async () => {
       const i = internals();
@@ -888,6 +1021,27 @@ describe('SessionService', () => {
       expect(mockEngine.forceDestroy).not.toHaveBeenCalled();
       expect(mockEngine.destroy).not.toHaveBeenCalled();
       expect(i.engines.has('sess-uuid-1')).toBe(true);
+    });
+
+    it('abandons an already-fired reconnect when a manual start replaces its state during DB preflight', async () => {
+      const i = internals();
+      let releasePreflight!: (session: Session) => void;
+      (repository.findOne as jest.Mock)
+        .mockImplementationOnce(() => new Promise<Session>(resolve => (releasePreflight = resolve)))
+        .mockResolvedValue(createMockSession());
+
+      const staleReconnect = i.executeReconnect('sess-uuid-1', createMockSession(), reconnectState);
+      await new Promise<void>(resolve => setImmediate(resolve));
+
+      // start() cancels the old reconnect state and installs a new generation while the fired timer is
+      // still awaiting its DB read.
+      await service.start('sess-uuid-1');
+      releasePreflight(createMockSession());
+      await staleReconnect;
+
+      expect(engineFactory.create).toHaveBeenCalledTimes(1);
+      expect(mockEngine.destroy).not.toHaveBeenCalled();
+      expect(i.engines.get('sess-uuid-1')).toBe(mockEngine);
     });
 
     it('does not stack reconnect timers when scheduled twice back-to-back', () => {
@@ -1111,6 +1265,126 @@ describe('SessionService', () => {
       expect(eventsGateway.emitSessionDisconnected).toHaveBeenCalledWith('sess-uuid-1', { reason: 'socket closed' });
     });
 
+    it('force-kills an unresponsive engine generation before scheduling its reconnect', async () => {
+      const callbacks = await startAndCapture();
+      let releaseForceDestroy: (() => void) | undefined;
+      mockEngine.forceDestroy.mockImplementationOnce(
+        () => new Promise<void>(resolve => (releaseForceDestroy = resolve)),
+      );
+      const scheduleReconnect = jest
+        .spyOn(service as unknown as { scheduleReconnect: (id: string, s: Session) => void }, 'scheduleReconnect')
+        .mockImplementation(() => {});
+
+      try {
+        callbacks.onUnresponsive?.('Transient capability probe timed out');
+
+        // Generation eviction is synchronous, so no second request can keep using the ghost while its
+        // Chromium kill is in progress. The reconnect must wait until forceDestroy has settled.
+        expect(enginesOf().has('sess-uuid-1')).toBe(false);
+        await new Promise<void>(resolve => setImmediate(resolve));
+        expect(mockEngine.forceDestroy).toHaveBeenCalledTimes(1);
+        expect(scheduleReconnect).not.toHaveBeenCalled();
+        await expect(service.start('sess-uuid-1')).rejects.toThrow(/recovery is in progress/i);
+
+        releaseForceDestroy?.();
+        releaseForceDestroy = undefined;
+        await new Promise<void>(resolve => setImmediate(resolve));
+        expect(scheduleReconnect).toHaveBeenCalledWith('sess-uuid-1', expect.objectContaining({ id: 'sess-uuid-1' }));
+      } finally {
+        // Never strand teardownEngineSafely's 10s guard if an assertion above fails.
+        releaseForceDestroy?.();
+      }
+    });
+
+    it('starts forceDestroy before a stalled status write and keeps reconnect blocked behind that write', async () => {
+      const callbacks = await startAndCapture();
+      (repository.update as jest.Mock).mockClear().mockImplementationOnce(() => new Promise(() => undefined));
+      const scheduleReconnect = jest
+        .spyOn(service as unknown as { scheduleReconnect: (id: string, s: Session) => void }, 'scheduleReconnect')
+        .mockImplementation(() => {});
+
+      callbacks.onUnresponsive?.('Transient capability probe timed out');
+
+      expect(mockEngine.forceDestroy).toHaveBeenCalledTimes(1);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(repository.update).toHaveBeenCalledWith('sess-uuid-1', { status: SessionStatus.DISCONNECTED });
+      expect(mockEngine.forceDestroy.mock.invocationCallOrder[0]).toBeLessThan(
+        (repository.update as jest.Mock).mock.invocationCallOrder[0],
+      );
+      expect(scheduleReconnect).not.toHaveBeenCalled();
+      expect((service as unknown as { recoveringSessions: Set<string> }).recoveringSessions.has('sess-uuid-1')).toBe(
+        true,
+      );
+    });
+
+    it('fails closed and blocks reconnect/start when forceDestroy rejects', async () => {
+      const callbacks = await startAndCapture();
+      mockEngine.forceDestroy.mockRejectedValueOnce(new Error('browser reap failed'));
+      const scheduleReconnect = jest
+        .spyOn(service as unknown as { scheduleReconnect: (id: string, s: Session) => void }, 'scheduleReconnect')
+        .mockImplementation(() => {});
+
+      callbacks.onUnresponsive?.('Transient capability probe timed out');
+      await new Promise<void>(resolve => setImmediate(resolve));
+
+      expect(scheduleReconnect).not.toHaveBeenCalled();
+      expect((service as unknown as { recoveringSessions: Set<string> }).recoveringSessions.has('sess-uuid-1')).toBe(
+        true,
+      );
+      await expect(service.start('sess-uuid-1')).rejects.toThrow(/recovery is in progress/i);
+    });
+
+    it('fails closed and blocks reconnect when forceDestroy exceeds the teardown deadline', async () => {
+      const callbacks = await startAndCapture();
+      mockEngine.forceDestroy.mockImplementationOnce(() => new Promise(() => undefined));
+      const scheduleReconnect = jest
+        .spyOn(service as unknown as { scheduleReconnect: (id: string, s: Session) => void }, 'scheduleReconnect')
+        .mockImplementation(() => {});
+      jest.useFakeTimers();
+
+      try {
+        callbacks.onUnresponsive?.('Transient capability probe timed out');
+        expect(mockEngine.forceDestroy).toHaveBeenCalledTimes(1);
+
+        await jest.advanceTimersByTimeAsync(10_100);
+
+        expect(scheduleReconnect).not.toHaveBeenCalled();
+        expect((service as unknown as { recoveringSessions: Set<string> }).recoveringSessions.has('sess-uuid-1')).toBe(
+          true,
+        );
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('does not schedule reconnect if the session is deleted while force recovery is pending', async () => {
+      const callbacks = await startAndCapture();
+      let releaseForceDestroy: (() => void) | undefined;
+      mockEngine.forceDestroy.mockImplementationOnce(
+        () => new Promise<void>(resolve => (releaseForceDestroy = resolve)),
+      );
+      const scheduleReconnect = jest
+        .spyOn(service as unknown as { scheduleReconnect: (id: string, s: Session) => void }, 'scheduleReconnect')
+        .mockImplementation(() => {});
+
+      try {
+        callbacks.onUnresponsive?.('Transient capability probe timed out');
+        await new Promise<void>(resolve => setImmediate(resolve));
+        expect(mockEngine.forceDestroy).toHaveBeenCalledTimes(1);
+
+        // Models delete() completing (row gone and its short stop marker already cleared) before the
+        // force-destroy Promise settles.
+        (repository.findOne as jest.Mock).mockResolvedValueOnce(null);
+        releaseForceDestroy?.();
+        releaseForceDestroy = undefined;
+        await new Promise<void>(resolve => setImmediate(resolve));
+
+        expect(scheduleReconnect).not.toHaveBeenCalled();
+      } finally {
+        releaseForceDestroy?.();
+      }
+    });
+
     it('ignores onReady from an engine that was torn down (post-stop window)', async () => {
       const callbacks = await startAndCapture();
       enginesOf().delete('sess-uuid-1'); // stop()/forceKill() removes the engine from the live map
@@ -1198,6 +1472,33 @@ describe('SessionService', () => {
       const sent = dispatchedEvents('message.sent');
       expect(sent).toHaveLength(1);
       expect(sent[0][0]).toBe('sess-uuid-1');
+    });
+
+    it('suppresses a reserved transient echo before logs, hooks, webhooks, sockets or activity writes', async () => {
+      transientMessageRegistry.consume.mockReturnValueOnce(true);
+      const callbacks = await startAndCaptureCallbacks();
+      (repository.update as jest.Mock).mockClear();
+      (hookManager.execute as jest.Mock).mockClear();
+      (webhookService.dispatch as jest.Mock).mockClear();
+      (eventsGateway.emitMessageSent as jest.Mock).mockClear();
+
+      callbacks.onMessageCreate!(
+        makeMessage({
+          id: 'wa-otp-1',
+          from: 'me@c.us',
+          to: '159442138038327@lid',
+          chatId: '159442138038327@lid',
+          body: 'رمز التحقق 123456',
+          fromMe: true,
+        }),
+      );
+      await flush();
+
+      expect(transientMessageRegistry.consume).toHaveBeenCalledWith('sess-uuid-1', 'رمز التحقق 123456');
+      expect(repository.update).not.toHaveBeenCalled();
+      expect(hookManager.execute).not.toHaveBeenCalled();
+      expect(webhookService.dispatch).not.toHaveBeenCalled();
+      expect(eventsGateway.emitMessageSent).not.toHaveBeenCalled();
     });
 
     it('does NOT persist an outgoing (message_create) self-message to the messages table', async () => {
@@ -1898,6 +2199,23 @@ describe('SessionService', () => {
       expect(auth).toHaveLength(1);
       expect(auth[0][0]).toBe('sess-uuid-1');
       expect(auth[0][2]).toMatchObject({ sessionId: 'sess-uuid-1', phone: '628123', pushName: 'Alice' });
+    });
+
+    it('does not write the linked phone or push name to application logs when ready', async () => {
+      const callbacks = await startAndCaptureCallbacks();
+      const logger = (service as unknown as { logger: { log: (...args: unknown[]) => void } }).logger;
+      const logSpy = jest.spyOn(logger, 'log');
+
+      callbacks.onReady!('628123', 'Alice');
+      await flush();
+
+      const serializedCalls = JSON.stringify(logSpy.mock.calls);
+      expect(serializedCalls).not.toContain('628123');
+      expect(serializedCalls).not.toContain('Alice');
+      expect(logSpy).toHaveBeenCalledWith('Session ready', {
+        sessionId: 'sess-uuid-1',
+        action: 'ready',
+      });
     });
 
     it('dispatches session.disconnected with the reason when the engine disconnects', async () => {

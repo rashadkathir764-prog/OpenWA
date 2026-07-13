@@ -1,8 +1,10 @@
 # Dependencies
 node_modules/
+**/node_modules/
 
 # Build output
 dist/
+**/dist/
 
 # Test coverage
 coverage/
@@ -16,6 +18,7 @@ coverage/
 data/
 
 # IDE
+.git/
 .idea/
 .vscode/
 *.swp

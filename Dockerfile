@@ -76,7 +76,9 @@ RUN apt-get update && apt-get install -y \
     procps \
     && rm -rf /var/lib/apt/lists/*
 
-# Set Puppeteer to skip automatic download during npm install (we download it explicitly below)
+# Set both current and legacy Puppeteer flags so npm install never downloads an unpinned browser.
+# The exact reviewed Chrome build is installed explicitly below instead.
+ENV PUPPETEER_SKIP_DOWNLOAD=true
 ENV PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=true
 
 # Create app user for security

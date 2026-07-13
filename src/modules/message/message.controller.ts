@@ -2,7 +2,13 @@ import { Controller, Post, Get, Param, Body, Query, HttpCode, HttpStatus } from 
 import { ApiTags, ApiOperation, ApiResponse, ApiParam, ApiQuery } from '@nestjs/swagger';
 import { MessageService } from './message.service';
 import { BulkMessageService } from './bulk-message.service';
-import { SendTextMessageDto, SendMediaMessageDto, SendAudioMessageDto, MessageResponseDto } from './dto';
+import {
+  SendTextMessageDto,
+  SendTransientTextDto,
+  SendMediaMessageDto,
+  SendAudioMessageDto,
+  MessageResponseDto,
+} from './dto';
 import { SendTemplateMessageDto } from './dto/send-template.dto';
 import { SendBulkMessageDto, BulkMessageResponseDto } from './dto/bulk-message.dto';
 import {
@@ -71,6 +77,21 @@ export class MessageController {
   @ApiResponse({ status: 404, description: 'Session not found' })
   async sendText(@Param('sessionId') sessionId: string, @Body() dto: SendTextMessageDto): Promise<MessageResponseDto> {
     return this.messageService.sendText(sessionId, dto);
+  }
+
+  @Post('send-transient-text')
+  @RequireRole(ApiKeyRole.TRANSIENT_SENDER)
+  @ApiOperation({ summary: 'Send a short individual text without persistence or event fan-out' })
+  @ApiParam({ name: 'sessionId', description: 'Session ID' })
+  @ApiResponse({ status: 201, description: 'Transient message accepted by the WhatsApp engine' })
+  @ApiResponse({ status: 400, description: 'Invalid individual recipient or request body' })
+  @ApiResponse({ status: 403, description: 'Dedicated transient sender role required' })
+  @ApiResponse({ status: 503, description: 'Transient transport unavailable, busy, or timed out' })
+  async sendTransientText(
+    @Param('sessionId') sessionId: string,
+    @Body() dto: SendTransientTextDto,
+  ): Promise<MessageResponseDto> {
+    return this.messageService.sendTransientText(sessionId, dto);
   }
 
   @Post('send-template')

@@ -2,6 +2,7 @@ import { BadRequestException, ForbiddenException, UnauthorizedException } from '
 import { ZodError } from 'zod';
 import type { AuthService } from '../../modules/auth/auth.service';
 import type { ToolDescriptor } from './tool-descriptor';
+import { ApiKeyRole } from '../../modules/auth/entities/api-key.entity';
 
 /**
  * Run one tool call with REST-equivalent guarantees, reusing core's own auth:
@@ -50,6 +51,10 @@ export async function invokeTool(
 
     apiKey = await authService.validateApiKey(rawKey, undefined, sessionId);
     onAuthenticated?.(apiKey.id);
+
+    if (apiKey.role === ApiKeyRole.TRANSIENT_SENDER) {
+      throw new ForbiddenException('Transient sender keys cannot invoke MCP tools');
+    }
 
     if (tool.requiredRole && !authService.hasPermission(apiKey, tool.requiredRole)) {
       throw new ForbiddenException('API key lacks the required role');

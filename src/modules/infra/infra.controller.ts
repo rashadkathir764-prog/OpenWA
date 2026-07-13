@@ -1066,6 +1066,9 @@ export class InfraController {
     await queryRunner.connect();
     await queryRunner.startTransaction();
 
+    const importQuery = (sql: string, parameters: unknown[] = []): Promise<unknown> =>
+      queryRunner.query(this.dataDataSource.options.type === 'postgres' ? sql : sql.replace(/\$\d+/g, '?'), parameters);
+
     try {
       // Clear existing data (in correct order due to foreign keys). templates and
       // baileys_stored_messages FK sessions ON DELETE CASCADE, so the sessions DELETE would clear
@@ -1111,7 +1114,7 @@ export class InfraController {
             continue;
           }
           try {
-            await queryRunner.query(
+            await importQuery(
               `INSERT INTO sessions (id, name, status, phone, "pushName", config, "proxyUrl", "proxyType", "connectedAt", "lastActiveAt", "createdAt", "updatedAt") 
                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
               [
@@ -1141,7 +1144,7 @@ export class InfraController {
       if (data.tables.webhooks?.length) {
         for (const webhook of data.tables.webhooks) {
           try {
-            await queryRunner.query(
+            await importQuery(
               `INSERT INTO webhooks (id, "sessionId", url, events, secret, headers, filters, active, "retryCount", "lastTriggeredAt", "createdAt", "updatedAt")
                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
               [
@@ -1175,7 +1178,7 @@ export class InfraController {
       if (data.tables.messages?.length) {
         for (const msg of data.tables.messages) {
           try {
-            await queryRunner.query(
+            await importQuery(
               `INSERT INTO messages (id, "sessionId", "waMessageId", "chatId", "from", "to", body, type, direction, "timestamp", metadata, status, "createdAt")
                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
               [
@@ -1210,7 +1213,7 @@ export class InfraController {
       if (data.tables.messageBatches?.length) {
         for (const batch of data.tables.messageBatches) {
           try {
-            await queryRunner.query(
+            await importQuery(
               `INSERT INTO message_batches (id, batch_id, session_id, status, messages, options, progress, results, current_index, created_at, updated_at, started_at, completed_at)
                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
               [
@@ -1253,7 +1256,7 @@ export class InfraController {
       if (data.tables.templates?.length) {
         for (const tpl of data.tables.templates) {
           try {
-            await queryRunner.query(
+            await importQuery(
               `INSERT INTO templates (id, "sessionId", name, body, header, footer, "createdAt", "updatedAt")
                VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
               [
@@ -1279,7 +1282,7 @@ export class InfraController {
       if (data.tables.baileysStoredMessages?.length) {
         for (const bsm of data.tables.baileysStoredMessages) {
           try {
-            await queryRunner.query(
+            await importQuery(
               `INSERT INTO baileys_stored_messages (id, "sessionId", "waMessageId", "serializedMessage", "createdAt")
                VALUES ($1, $2, $3, $4, $5)`,
               [bsm.id, bsm.sessionId, bsm.waMessageId, bsm.serializedMessage, bsm.createdAt],
@@ -1296,7 +1299,7 @@ export class InfraController {
       if (data.tables.lidMappings?.length) {
         for (const lm of data.tables.lidMappings) {
           try {
-            await queryRunner.query(
+            await importQuery(
               `INSERT INTO lid_mappings (lid, phone, "sessionId", "updatedAt") VALUES ($1, $2, $3, $4)`,
               [lm.lid, lm.phone ?? null, lm.sessionId ?? null, lm.updatedAt],
             );
@@ -1312,7 +1315,7 @@ export class InfraController {
       if (data.tables.pluginInstances?.length) {
         for (const pi of data.tables.pluginInstances) {
           try {
-            await queryRunner.query(
+            await importQuery(
               `INSERT INTO plugin_instances (id, "pluginId", "instanceId", "sessionScope", secret, "verifyToken", config, enabled, "createdAt", "updatedAt")
                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
               [
@@ -1340,7 +1343,7 @@ export class InfraController {
       if (data.tables.conversationMappings?.length) {
         for (const cm of data.tables.conversationMappings) {
           try {
-            await queryRunner.query(
+            await importQuery(
               `INSERT INTO conversation_mappings (id, "sessionId", "chatId", "pluginId", "instanceId", "providerConversationId", "handoverState", metadata, "updatedAt")
                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
               [
@@ -1371,7 +1374,7 @@ export class InfraController {
       if (data.tables.ingressEvents?.length) {
         for (const ie of data.tables.ingressEvents) {
           try {
-            await queryRunner.query(
+            await importQuery(
               `INSERT INTO ingress_events (id, "instanceId", "pluginId", "providerDeliveryId", route, payload, "sessionId", "createdAt")
                VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
               [
@@ -1397,7 +1400,7 @@ export class InfraController {
       if (data.tables.webhookDeliveryFailures?.length) {
         for (const wf of data.tables.webhookDeliveryFailures) {
           try {
-            await queryRunner.query(
+            await importQuery(
               `INSERT INTO webhook_delivery_failures (id, "webhookId", "sessionId", event, url, "idempotencyKey", "deliveryId", attempts, "lastStatusCode", "lastError", "createdAt")
                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
               [
@@ -1426,7 +1429,7 @@ export class InfraController {
       if (data.tables.integrationDeliveryFailures?.length) {
         for (const df of data.tables.integrationDeliveryFailures) {
           try {
-            await queryRunner.query(
+            await importQuery(
               `INSERT INTO integration_delivery_failures (id, direction, "pluginId", "instanceId", "sessionId", "deliveryId", attempts, "lastError", payload, redriven, "createdAt")
                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
               [

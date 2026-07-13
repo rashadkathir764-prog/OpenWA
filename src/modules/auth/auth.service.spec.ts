@@ -65,8 +65,11 @@ describe('resolveSeedApiKey (first-boot default admin key)', () => {
 describe('bannerKeyLine (startup banner key masking)', () => {
   const FULL = 'owa_k1_0123456789abcdef0123456789abcdef';
 
-  it('prints the full key only when it was just created', () => {
-    expect(bannerKeyLine(FULL, true)).toBe(FULL);
+  it('never prints the full key, including on first boot', () => {
+    const line = bannerKeyLine(FULL, true);
+    expect(line).not.toContain('0123456789abcdef');
+    expect(line.startsWith('owa_k1_0')).toBe(true);
+    expect(line).toMatch(/data\/\.api-key|dashboard/);
   });
 
   it('masks the key on subsequent boots — the full secret is never re-logged', () => {
@@ -442,6 +445,8 @@ describe('AuthService', () => {
   // ── hasPermission ─────────────────────────────────────────────────
 
   describe('hasPermission', () => {
+    const transientSender = 'transient_sender' as ApiKeyRole;
+
     it('should allow ADMIN to access ADMIN routes', () => {
       const key = createMockApiKey({ role: ApiKeyRole.ADMIN });
       expect(service.hasPermission(key, ApiKeyRole.ADMIN)).toBe(true);
@@ -464,6 +469,20 @@ describe('AuthService', () => {
 
     it('should deny OPERATOR access to ADMIN routes', () => {
       const key = createMockApiKey({ role: ApiKeyRole.OPERATOR });
+      expect(service.hasPermission(key, ApiKeyRole.ADMIN)).toBe(false);
+    });
+
+    it('allows ADMIN and only the dedicated sender role to access transient-send routes', () => {
+      expect(service.hasPermission(createMockApiKey({ role: ApiKeyRole.ADMIN }), transientSender)).toBe(true);
+      expect(service.hasPermission(createMockApiKey({ role: transientSender }), transientSender)).toBe(true);
+      expect(service.hasPermission(createMockApiKey({ role: ApiKeyRole.OPERATOR }), transientSender)).toBe(false);
+      expect(service.hasPermission(createMockApiKey({ role: ApiKeyRole.VIEWER }), transientSender)).toBe(false);
+    });
+
+    it('denies the dedicated sender role access to every ordinary route class', () => {
+      const key = createMockApiKey({ role: transientSender });
+      expect(service.hasPermission(key, ApiKeyRole.VIEWER)).toBe(false);
+      expect(service.hasPermission(key, ApiKeyRole.OPERATOR)).toBe(false);
       expect(service.hasPermission(key, ApiKeyRole.ADMIN)).toBe(false);
     });
   });
