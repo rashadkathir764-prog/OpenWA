@@ -15,11 +15,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   transient send evicts that engine generation and starts force-killing its own Chromium before any
   database write. Reconnect/manual start remain fail-closed unless teardown proves the old generation
   was reaped; an initializing/stopping generation reports unavailable without being killed.
-  Transient sends now try the private `@c.us` target directly with `sendSeen` and link previews disabled,
-  perform a bounded call-local LID lookup only after `No LID for user`, enforce a 10s total deadline,
-  reject concurrent sends per session, and map unavailable transport states to HTTP 503. A timed-out
+  Transient sends now probe private `@c.us` chat existence without materializing a Chat model, resolve
+  a call-local LID before sending when that address is absent or after an explicit `No LID for user`,
+  enforce a 10s total deadline, reject concurrent sends per session, and map unavailable transport
+  states to HTTP 503. A timed-out
   non-cancellable send retains a bounded ten-minute HMAC-only suppression tombstone so an observed
   multi-minute late engine echo cannot persist OTP plaintext.
+
+### Fixed
+
+- **Aarast transient sends now distinguish confirmed, rejected, and ambiguous outcomes.** The
+  whatsapp-web.js adapter waits for the send-result promise, sends a migrated `@c.us` recipient once
+  through its canonical `@lid` after a bounded pre-send existence probe, and never retries an
+  undefined post-send result that may already have been accepted. It returns `deliveryStatus: SENT`
+  only after a concrete message acknowledgement. Safe 503 bodies now expose only
+  `NOT_ATTEMPTED`, `REJECTED`, or `DELIVERY_UNCERTAIN`; protocol failures after a send starts remain
+  uncertain, while only real operation timeouts force-recover the Chromium generation.
 
 ## [0.8.17] - 2026-07-13
 

@@ -9,6 +9,7 @@ import {
   SendMediaMessageDto,
   SendAudioMessageDto,
   MessageResponseDto,
+  TransientMessageResponseDto,
 } from './dto';
 import { SendTemplateMessageDto } from './dto/send-template.dto';
 import { assertBase64WithinMediaCap } from './media-cap.util';
@@ -105,14 +106,14 @@ export class MessageService {
    * lifecycle. The reservation is created before the engine call so a synchronous message_create
    * echo can be suppressed even if it races ahead of the resolved send promise.
    */
-  async sendTransientText(sessionId: string, dto: SendTransientTextDto): Promise<MessageResponseDto> {
+  async sendTransientText(sessionId: string, dto: SendTransientTextDto): Promise<TransientMessageResponseDto> {
     if (this.transientSendsInFlight.has(sessionId)) {
-      throw new ServiceUnavailableException('Transient text transport is busy; retry shortly');
+      throw this.transientDeliveryFailure('NOT_ATTEMPTED');
     }
 
     const engine = this.sessionService.getEngine(sessionId);
     if (!engine || typeof engine.sendTransientTextMessage !== 'function') {
-      throw new ServiceUnavailableException('Transient text sending is unavailable');
+      throw this.transientDeliveryFailure('NOT_ATTEMPTED');
     }
 
     this.transientSendsInFlight.add(sessionId);
@@ -121,7 +122,11 @@ export class MessageService {
     try {
       claim = this.transientMessageRegistry.reserve(sessionId, dto.text);
       const result = await engine.sendTransientTextMessage(dto.chatId, dto.text);
-      return { messageId: result.id, timestamp: result.timestamp };
+      return {
+        messageId: result.id,
+        timestamp: result.timestamp,
+        deliveryStatus: 'SENT',
+      };
     } catch (error) {
       // sendMessage cannot be cancelled at the Promise boundary. On a send/retry timeout the engine
       // may have accepted the OTP and emit its message_create echo late, so retain the HMAC claim as
@@ -134,12 +139,29 @@ export class MessageService {
           this.transientMessageRegistry.cancel(claim);
         }
       }
-      // This is a private machine endpoint. Never leak CDP, recipient, or wwjs internals; every engine
-      // failure is retryable/unavailable from Aarast's perspective and maps to the same generic 503.
-      throw new ServiceUnavailableException('Transient text transport is temporarily unavailable');
+      const code = deliveryUncertain ? 'DELIVERY_UNCERTAIN' : claim ? 'REJECTED' : 'NOT_ATTEMPTED';
+      // This private endpoint exposes only a stable delivery-state code. It
+      // never returns the recipient, message body, Chromium error, or wwjs
+      // internals, but it lets Aarast avoid keeping an OTP active when no send
+      // was attempted.
+      this.logger.warn('Transient text delivery did not complete', {
+        action: 'transient_delivery_failed',
+        deliveryCode: code,
+      });
+      throw this.transientDeliveryFailure(code);
     } finally {
       this.transientSendsInFlight.delete(sessionId);
     }
+  }
+
+  private transientDeliveryFailure(
+    code: 'NOT_ATTEMPTED' | 'REJECTED' | 'DELIVERY_UNCERTAIN',
+  ): ServiceUnavailableException {
+    return new ServiceUnavailableException({
+      statusCode: 503,
+      code,
+      message: 'Transient text transport is temporarily unavailable',
+    });
   }
 
   /**

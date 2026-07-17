@@ -6,7 +6,11 @@ import { REQUIRED_ROLE_KEY } from '../auth/decorators/auth.decorators';
 
 describe('MessageController transient send contract', () => {
   const messageService = {
-    sendTransientText: jest.fn().mockResolvedValue({ messageId: 'wa-1', timestamp: 123 }),
+    sendTransientText: jest.fn().mockResolvedValue({
+      messageId: 'wa-1',
+      timestamp: 123,
+      deliveryStatus: 'SENT',
+    }),
   };
   const controller = new MessageController(messageService as never, {} as never);
 
@@ -23,7 +27,11 @@ describe('MessageController transient send contract', () => {
       }
     ).sendTransientText;
 
-    await expect(handler.call(controller, 'sess-1', dto)).resolves.toEqual({ messageId: 'wa-1', timestamp: 123 });
+    await expect(handler.call(controller, 'sess-1', dto)).resolves.toEqual({
+      messageId: 'wa-1',
+      timestamp: 123,
+      deliveryStatus: 'SENT',
+    });
     expect(messageService.sendTransientText).toHaveBeenCalledWith('sess-1', dto);
   });
 });

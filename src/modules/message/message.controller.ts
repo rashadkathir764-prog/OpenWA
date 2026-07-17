@@ -8,6 +8,7 @@ import {
   SendMediaMessageDto,
   SendAudioMessageDto,
   MessageResponseDto,
+  TransientMessageResponseDto,
 } from './dto';
 import { SendTemplateMessageDto } from './dto/send-template.dto';
 import { SendBulkMessageDto, BulkMessageResponseDto } from './dto/bulk-message.dto';
@@ -83,14 +84,33 @@ export class MessageController {
   @RequireRole(ApiKeyRole.TRANSIENT_SENDER)
   @ApiOperation({ summary: 'Send a short individual text without persistence or event fan-out' })
   @ApiParam({ name: 'sessionId', description: 'Session ID' })
-  @ApiResponse({ status: 201, description: 'Transient message accepted by the WhatsApp engine' })
+  @ApiResponse({
+    status: 201,
+    description: 'Transient message accepted by the WhatsApp engine',
+    type: TransientMessageResponseDto,
+  })
   @ApiResponse({ status: 400, description: 'Invalid individual recipient or request body' })
   @ApiResponse({ status: 403, description: 'Dedicated transient sender role required' })
-  @ApiResponse({ status: 503, description: 'Transient transport unavailable, busy, or timed out' })
+  @ApiResponse({
+    status: 503,
+    description: 'Transient transport did not produce a confirmed send acknowledgement',
+    schema: {
+      type: 'object',
+      required: ['statusCode', 'code', 'message'],
+      properties: {
+        statusCode: { type: 'number', enum: [503] },
+        code: {
+          type: 'string',
+          enum: ['NOT_ATTEMPTED', 'REJECTED', 'DELIVERY_UNCERTAIN'],
+        },
+        message: { type: 'string' },
+      },
+    },
+  })
   async sendTransientText(
     @Param('sessionId') sessionId: string,
     @Body() dto: SendTransientTextDto,
-  ): Promise<MessageResponseDto> {
+  ): Promise<TransientMessageResponseDto> {
     return this.messageService.sendTransientText(sessionId, dto);
   }
 

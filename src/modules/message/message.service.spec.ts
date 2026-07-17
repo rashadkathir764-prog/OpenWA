@@ -234,7 +234,11 @@ describe('MessageService', () => {
         text: 'رمز التحقق 123456',
       });
 
-      expect(result).toEqual({ messageId: 'wa-msg-1', timestamp: 1706868000 });
+      expect(result).toEqual({
+        messageId: 'wa-msg-1',
+        timestamp: 1706868000,
+        deliveryStatus: 'SENT',
+      });
       expect(transientRegistry.reserve).toHaveBeenCalledWith('sess-1', 'رمز التحقق 123456');
       expect(mockEngine.sendTransientTextMessage).toHaveBeenCalledWith('967700000001@c.us', 'رمز التحقق 123456');
       expect(mockEngine.sendTextMessage).not.toHaveBeenCalled();
@@ -260,6 +264,7 @@ describe('MessageService', () => {
         caught = error;
       }
       expect(caught).toMatchObject({ status: 503 });
+      expect(caught).toMatchObject({ response: { code: 'REJECTED' } });
       expect(JSON.stringify((caught as { response?: unknown }).response)).not.toContain('engine unavailable');
 
       expect(transientRegistry.cancel).toHaveBeenCalledWith({ id: 'claim-1', fingerprint: 'digest-1' });
@@ -277,7 +282,7 @@ describe('MessageService', () => {
           chatId: '967700000001@c.us',
           text: 'رمز التحقق 123456',
         }),
-      ).rejects.toThrow('Transient text sending is unavailable');
+      ).rejects.toMatchObject({ response: { code: 'NOT_ATTEMPTED' } });
 
       expect(mockEngine.sendTextMessage).not.toHaveBeenCalled();
       expect(transientRegistry.reserve).not.toHaveBeenCalled();
@@ -291,7 +296,10 @@ describe('MessageService', () => {
         text: 'OTP 123456',
       });
 
-      await expect(send).rejects.toMatchObject({ status: 503 });
+      await expect(send).rejects.toMatchObject({
+        status: 503,
+        response: { code: 'REJECTED' },
+      });
       expect(transientRegistry.cancel).toHaveBeenCalledWith({ id: 'claim-1', fingerprint: 'digest-1' });
     });
 
@@ -305,7 +313,10 @@ describe('MessageService', () => {
           chatId: '967700000001@c.us',
           text: 'OTP 123456',
         }),
-      ).rejects.toMatchObject({ status: 503 });
+      ).rejects.toMatchObject({
+        status: 503,
+        response: { code: 'DELIVERY_UNCERTAIN' },
+      });
 
       expect(transientRegistry.cancel).not.toHaveBeenCalled();
       expect(transientRegistry.retainUncertain).toHaveBeenCalledWith({
@@ -329,12 +340,19 @@ describe('MessageService', () => {
         text: 'OTP 222222',
       });
 
-      await expect(second).rejects.toMatchObject({ status: 503 });
+      await expect(second).rejects.toMatchObject({
+        status: 503,
+        response: { code: 'NOT_ATTEMPTED' },
+      });
       expect(mockEngine.sendTransientTextMessage).toHaveBeenCalledTimes(1);
       expect(transientRegistry.reserve).toHaveBeenCalledTimes(1);
 
       release(mockEngineResult);
-      await expect(first).resolves.toEqual({ messageId: 'wa-msg-1', timestamp: 1706868000 });
+      await expect(first).resolves.toEqual({
+        messageId: 'wa-msg-1',
+        timestamp: 1706868000,
+        deliveryStatus: 'SENT',
+      });
     });
 
     it('returns HTTP 503 without reserving a claim when the live engine is absent', async () => {
@@ -345,7 +363,10 @@ describe('MessageService', () => {
           chatId: '967700000001@c.us',
           text: 'OTP 123456',
         }),
-      ).rejects.toMatchObject({ status: 503 });
+      ).rejects.toMatchObject({
+        status: 503,
+        response: { code: 'NOT_ATTEMPTED' },
+      });
 
       expect(transientRegistry.reserve).not.toHaveBeenCalled();
     });
@@ -360,14 +381,21 @@ describe('MessageService', () => {
           chatId: '967700000001@c.us',
           text: 'OTP 123456',
         }),
-      ).rejects.toMatchObject({ status: 503 });
+      ).rejects.toMatchObject({
+        status: 503,
+        response: { code: 'NOT_ATTEMPTED' },
+      });
 
       await expect(
         service.sendTransientText('sess-1', {
           chatId: '967700000001@c.us',
           text: 'OTP 654321',
         }),
-      ).resolves.toEqual({ messageId: 'wa-msg-1', timestamp: 1706868000 });
+      ).resolves.toEqual({
+        messageId: 'wa-msg-1',
+        timestamp: 1706868000,
+        deliveryStatus: 'SENT',
+      });
       expect(mockEngine.sendTransientTextMessage).toHaveBeenCalledTimes(1);
     });
   });

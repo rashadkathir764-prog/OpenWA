@@ -251,6 +251,16 @@ export const TRANSIENT_CAPABILITY_PROBE_TIMEOUT_MS = 1_500;
 export const TRANSIENT_SEND_DEADLINE_MS = 10_000;
 /** A NoLid fallback is exceptional and must never turn into the old multi-minute getNumberId hang. */
 export const TRANSIENT_LID_RESOLUTION_TIMEOUT_MS = 1_500;
+/** A read-only chat lookup separates pre-send address failure from an ambiguous post-send result. */
+export const TRANSIENT_RECIPIENT_LOOKUP_TIMEOUT_MS = 1_500;
+
+/** Identifies a local wall-clock timeout so only a truly hung runtime is force-recovered. */
+class TransientOperationTimeoutError extends TransientTransportUnavailableError {
+  constructor(label: string, deliveryUncertain = false) {
+    super(`Transient ${label} timed out`, deliveryUncertain);
+    this.name = 'TransientOperationTimeoutError';
+  }
+}
 
 export class WhatsAppWebJsAdapter extends EventEmitter implements IWhatsAppEngine {
   private client: Client | null = null;
@@ -835,7 +845,7 @@ export class WhatsAppWebJsAdapter extends EventEmitter implements IWhatsAppEngin
         operation,
         new Promise<never>((_, reject) => {
           timer = setTimeout(
-            () => reject(new TransientTransportUnavailableError(`Transient ${label} timed out`, deliveryUncertain)),
+            () => reject(new TransientOperationTimeoutError(label, deliveryUncertain)),
             Math.max(1, timeoutMs),
           );
           timer.unref?.();
@@ -844,6 +854,33 @@ export class WhatsAppWebJsAdapter extends EventEmitter implements IWhatsAppEngin
     } finally {
       if (timer) clearTimeout(timer);
     }
+  }
+
+  /** Read only the existence bit; never materialize a Chat model in Node memory. */
+  private async hasTransientChat(chatId: string): Promise<boolean> {
+    const page = (
+      this.client as unknown as {
+        pupPage?: {
+          evaluate: <T>(fn: (id: string) => Promise<T>, id: string) => Promise<T>;
+        };
+      }
+    )?.pupPage;
+    if (!page) {
+      throw new Error('Transient WhatsApp page is unavailable');
+    }
+    return page.evaluate(async id => {
+      const wwebjs = (
+        window as unknown as {
+          WWebJS?: {
+            getChat: (chatId: string, options: { getAsModel: false }) => Promise<unknown>;
+          };
+        }
+      ).WWebJS;
+      if (!wwebjs?.getChat) {
+        throw new Error('Transient WhatsApp runtime is unavailable');
+      }
+      return Boolean(await wwebjs.getChat(id, { getAsModel: false }));
+    }, chatId);
   }
 
   /** Mark this generation unhealthy and invoke the force-recovery callback exactly once. */
@@ -1126,45 +1163,113 @@ export class WhatsAppWebJsAdapter extends EventEmitter implements IWhatsAppEngin
 
     const deadlineAt = Date.now() + TRANSIENT_SEND_DEADLINE_MS;
     const remainingMs = (): number => Math.max(1, deadlineAt - Date.now());
-    const sendOptions = { linkPreview: false, sendSeen: false } as const;
-    const send = (to: string) =>
-      this.withTransientTimeout(this.client!.sendMessage(to, text, sendOptions), remainingMs(), 'send', true);
-
-    let msg: Awaited<ReturnType<Client['sendMessage']>>;
-    try {
-      // Most recipients work directly as @c.us. Do not run getNumberId pre-flight: in the observed
-      // ghost runtime both getNumberId and sendMessage wedged for minutes, and the lookup also retains
-      // avoidable recipient activity. Resolve only when wwjs explicitly returns NoLid.
-      msg = await send(chatId);
-    } catch (error) {
-      if (error instanceof TransientTransportUnavailableError) {
-        this.reportTransientUnresponsive('Transient send timed out');
-        throw error;
-      }
-      if (!isNoLidForUserError(error)) throw error;
-
-      let fresh: string;
+    const sendOptions = {
+      linkPreview: false,
+      sendSeen: false,
+      // Await WhatsApp Web's send-result promise instead of treating the
+      // locally-created message model as proof that the server accepted it.
+      waitUntilMsgSent: true,
+    } as const;
+    const resolveCanonicalRecipient = async (): Promise<string> => {
       try {
         const wid = await this.withTransientTimeout(
-          this.getNumberId(chatId),
+          this.getNumberId(userPart(chatId)),
           Math.min(TRANSIENT_LID_RESOLUTION_TIMEOUT_MS, remainingMs()),
           'NoLid resolution',
         );
-        fresh = wid ?? chatId;
-      } catch {
-        const unavailable = new TransientTransportUnavailableError('Transient NoLid resolution is unavailable');
-        this.reportTransientUnresponsive('Transient NoLid resolution failed or timed out');
-        throw unavailable;
+        const fresh = wid ?? chatId;
+        if (fresh === chatId) {
+          throw new TransientTransportUnavailableError('Transient recipient canonical resolution is unavailable');
+        }
+        return fresh;
+      } catch (resolutionError) {
+        if (resolutionError instanceof TransientOperationTimeoutError) {
+          this.reportTransientUnresponsive('Transient NoLid resolution timed out');
+        }
+        if (resolutionError instanceof TransientTransportUnavailableError) {
+          throw resolutionError;
+        }
+        throw new TransientTransportUnavailableError('Transient NoLid resolution is unavailable');
+      }
+    };
+    const send = async (to: string): Promise<Message> => {
+      const message = await this.withTransientTimeout(
+        this.client!.sendMessage(to, text, sendOptions),
+        remainingMs(),
+        'send',
+        true,
+      );
+      if (!message) {
+        // whatsapp-web.js also returns undefined after entering the send path
+        // when WhatsApp accepted the message but no model was returned. Never
+        // retry this ambiguous result: doing so can deliver the OTP twice.
+        throw new TransientTransportUnavailableError('Transient send acknowledgement is unavailable', true);
+      }
+      return message;
+    };
+
+    let msg: Awaited<ReturnType<Client['sendMessage']>>;
+    let to = chatId;
+    try {
+      // whatsapp-web.js collapses two materially different outcomes into an
+      // undefined send result: no chat before sending, and no message model
+      // after sending. A bounded, read-only lookup disambiguates the former so
+      // only a proven pre-send address failure may resolve to @lid and retry.
+      const hasDirectChat = Boolean(
+        await this.withTransientTimeout(
+          this.hasTransientChat(chatId),
+          Math.min(TRANSIENT_RECIPIENT_LOOKUP_TIMEOUT_MS, remainingMs()),
+          'recipient lookup',
+        ),
+      );
+      if (!hasDirectChat) {
+        to = await resolveCanonicalRecipient();
+      }
+    } catch (lookupError) {
+      if (lookupError instanceof TransientOperationTimeoutError) {
+        this.reportTransientUnresponsive('Transient recipient lookup timed out');
+      }
+      if (lookupError instanceof TransientTransportUnavailableError) {
+        throw lookupError;
+      }
+      throw new TransientTransportUnavailableError('Transient recipient lookup is unavailable');
+    }
+
+    try {
+      msg = await send(to);
+    } catch (error) {
+      if (error instanceof TransientOperationTimeoutError) {
+        this.reportTransientUnresponsive('Transient send timed out');
+        throw error;
+      }
+      if (error instanceof TransientTransportUnavailableError) {
+        throw error;
+      }
+      if (!isNoLidForUserError(error)) {
+        // whatsapp-web.js has already entered its send path. A CDP/ProtocolError
+        // can race with WhatsApp accepting the message, so a missing
+        // acknowledgement is not a definitive rejection.
+        throw new TransientTransportUnavailableError('Transient send acknowledgement is unavailable', true);
       }
 
-      if (fresh === chatId) throw error;
+      if (to !== chatId) {
+        throw new TransientTransportUnavailableError('Transient recipient canonical resolution is unavailable');
+      }
+      const fresh = await resolveCanonicalRecipient();
       try {
         msg = await send(fresh);
       } catch (retryError) {
-        if (retryError instanceof TransientTransportUnavailableError) {
+        if (retryError instanceof TransientOperationTimeoutError) {
           this.reportTransientUnresponsive('Transient retry timed out');
+          throw retryError;
         }
-        throw retryError;
+        if (isNoLidForUserError(retryError)) {
+          throw new TransientTransportUnavailableError('Transient canonical recipient is unavailable');
+        }
+        if (retryError instanceof TransientTransportUnavailableError) {
+          throw retryError;
+        }
+        throw new TransientTransportUnavailableError('Transient retry acknowledgement is unavailable', true);
       }
     }
 
