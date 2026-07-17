@@ -856,7 +856,7 @@ export class WhatsAppWebJsAdapter extends EventEmitter implements IWhatsAppEngin
     }
   }
 
-  /** Read only the existence bit; never materialize a Chat model in Node memory. */
+  /** Inspect only the existence bit in Node; upstream may materialize its latest chat internally but never sends. */
   private async hasTransientChat(chatId: string): Promise<boolean> {
     const page = (
       this.client as unknown as {
@@ -1177,11 +1177,12 @@ export class WhatsAppWebJsAdapter extends EventEmitter implements IWhatsAppEngin
           Math.min(TRANSIENT_LID_RESOLUTION_TIMEOUT_MS, remainingMs()),
           'NoLid resolution',
         );
-        const fresh = wid ?? chatId;
-        if (fresh === chatId) {
+        if (!wid || (wid !== chatId && !/^\d+@lid$/.test(wid))) {
           throw new TransientTransportUnavailableError('Transient recipient canonical resolution is unavailable');
         }
-        return fresh;
+        // A server-confirmed non-migrated number legitimately resolves to the
+        // same @c.us. Only null means that WhatsApp did not confirm an account.
+        return wid;
       } catch (resolutionError) {
         if (resolutionError instanceof TransientOperationTimeoutError) {
           this.reportTransientUnresponsive('Transient NoLid resolution timed out');
@@ -1192,7 +1193,7 @@ export class WhatsAppWebJsAdapter extends EventEmitter implements IWhatsAppEngin
         throw new TransientTransportUnavailableError('Transient NoLid resolution is unavailable');
       }
     };
-    const send = async (to: string): Promise<Message> => {
+    const send = async (to: string): Promise<MessageResult> => {
       const message = await this.withTransientTimeout(
         this.client!.sendMessage(to, text, sendOptions),
         remainingMs(),
@@ -1205,15 +1206,33 @@ export class WhatsAppWebJsAdapter extends EventEmitter implements IWhatsAppEngin
         // retry this ambiguous result: doing so can deliver the OTP twice.
         throw new TransientTransportUnavailableError('Transient send acknowledgement is unavailable', true);
       }
-      return message;
+      try {
+        const messageId = message.id?._serialized;
+        const timestamp = message.timestamp;
+        if (
+          typeof messageId !== 'string' ||
+          messageId.trim().length === 0 ||
+          typeof timestamp !== 'number' ||
+          !Number.isFinite(timestamp) ||
+          timestamp <= 0
+        ) {
+          throw new TransientTransportUnavailableError('Transient send acknowledgement is incomplete', true);
+        }
+        return { id: messageId, timestamp };
+      } catch (acknowledgementError) {
+        if (acknowledgementError instanceof TransientTransportUnavailableError) {
+          throw acknowledgementError;
+        }
+        throw new TransientTransportUnavailableError('Transient send acknowledgement is incomplete', true);
+      }
     };
 
-    let msg: Awaited<ReturnType<Client['sendMessage']>>;
+    let result: MessageResult;
     let to = chatId;
     try {
       // whatsapp-web.js collapses two materially different outcomes into an
       // undefined send result: no chat before sending, and no message model
-      // after sending. A bounded, read-only lookup disambiguates the former so
+      // after sending. A bounded, non-send lookup disambiguates the former so
       // only a proven pre-send address failure may resolve to @lid and retry.
       const hasDirectChat = Boolean(
         await this.withTransientTimeout(
@@ -1236,7 +1255,7 @@ export class WhatsAppWebJsAdapter extends EventEmitter implements IWhatsAppEngin
     }
 
     try {
-      msg = await send(to);
+      result = await send(to);
     } catch (error) {
       if (error instanceof TransientOperationTimeoutError) {
         this.reportTransientUnresponsive('Transient send timed out');
@@ -1256,8 +1275,14 @@ export class WhatsAppWebJsAdapter extends EventEmitter implements IWhatsAppEngin
         throw new TransientTransportUnavailableError('Transient recipient canonical resolution is unavailable');
       }
       const fresh = await resolveCanonicalRecipient();
+      if (fresh === to) {
+        // The first send already entered whatsapp-web.js. Retrying the same
+        // address after No LID could duplicate an OTP without changing the
+        // failure condition.
+        throw new TransientTransportUnavailableError('Transient recipient canonical resolution is unavailable');
+      }
       try {
-        msg = await send(fresh);
+        result = await send(fresh);
       } catch (retryError) {
         if (retryError instanceof TransientOperationTimeoutError) {
           this.reportTransientUnresponsive('Transient retry timed out');
@@ -1273,10 +1298,7 @@ export class WhatsAppWebJsAdapter extends EventEmitter implements IWhatsAppEngin
       }
     }
 
-    return {
-      id: msg.id._serialized,
-      timestamp: msg.timestamp,
-    };
+    return result;
   }
 
   async sendImageMessage(chatId: string, media: MediaInput): Promise<MessageResult> {

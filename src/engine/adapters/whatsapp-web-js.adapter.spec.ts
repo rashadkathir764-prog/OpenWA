@@ -1940,6 +1940,127 @@ describe('LID mapping persistence to LidMappingStore (#583 R3)', () => {
     expect(remember).not.toHaveBeenCalled();
   });
 
+  it('sends once to a server-confirmed non-migrated @c.us when the direct chat is absent', async () => {
+    const remember = jest.fn().mockResolvedValue(undefined);
+    const evaluate = jest.fn().mockResolvedValue(false);
+    const getNumberId = jest.fn().mockResolvedValue({ _serialized: '529934031058@c.us' });
+    const sendMessage = jest.fn().mockResolvedValue(sentMessage);
+    const adapter = readyWithStore({ pupPage: { evaluate }, getNumberId, sendMessage }, makeStore(remember));
+
+    await expect(adapter.sendTransientTextMessage('529934031058@c.us', 'رمز التحقق 123456')).resolves.toEqual({
+      id: 'OUT1',
+      timestamp: 1700000001,
+    });
+
+    expect(evaluate).toHaveBeenCalledTimes(1);
+    expect(getNumberId).toHaveBeenCalledWith('529934031058');
+    expect(sendMessage).toHaveBeenCalledTimes(1);
+    expect(sendMessage).toHaveBeenCalledWith('529934031058@c.us', 'رمز التحقق 123456', {
+      linkPreview: false,
+      sendSeen: false,
+      waitUntilMsgSent: true,
+    });
+    expect(remember).not.toHaveBeenCalled();
+  });
+
+  it('rejects an absent unregistered recipient before entering the send path', async () => {
+    const remember = jest.fn().mockResolvedValue(undefined);
+    const evaluate = jest.fn().mockResolvedValue(false);
+    const getNumberId = jest.fn().mockResolvedValue(null);
+    const sendMessage = jest.fn();
+    const adapter = readyWithStore({ pupPage: { evaluate }, getNumberId, sendMessage }, makeStore(remember));
+
+    await expect(adapter.sendTransientTextMessage('529934031058@c.us', 'OTP 123456')).rejects.toMatchObject({
+      name: 'TransientTransportUnavailableError',
+      deliveryUncertain: false,
+    } satisfies Partial<TransientTransportUnavailableError>);
+
+    expect(getNumberId).toHaveBeenCalledWith('529934031058');
+    expect(sendMessage).not.toHaveBeenCalled();
+    expect(remember).not.toHaveBeenCalled();
+  });
+
+  it('marks a missing acknowledgement uncertain after one send to a confirmed non-migrated @c.us', async () => {
+    const remember = jest.fn().mockResolvedValue(undefined);
+    const evaluate = jest.fn().mockResolvedValue(false);
+    const getNumberId = jest.fn().mockResolvedValue({ _serialized: '529934031058@c.us' });
+    const sendMessage = jest.fn().mockResolvedValue(undefined);
+    const adapter = readyWithStore({ pupPage: { evaluate }, getNumberId, sendMessage }, makeStore(remember));
+
+    await expect(adapter.sendTransientTextMessage('529934031058@c.us', 'OTP 123456')).rejects.toMatchObject({
+      name: 'TransientTransportUnavailableError',
+      deliveryUncertain: true,
+    } satisfies Partial<TransientTransportUnavailableError>);
+
+    expect(sendMessage).toHaveBeenCalledTimes(1);
+    expect(sendMessage).toHaveBeenCalledWith('529934031058@c.us', 'OTP 123456', {
+      linkPreview: false,
+      sendSeen: false,
+      waitUntilMsgSent: true,
+    });
+    expect(remember).not.toHaveBeenCalled();
+  });
+
+  it('does not retry No LID when server re-resolution confirms the same @c.us', async () => {
+    const remember = jest.fn().mockResolvedValue(undefined);
+    const evaluate = jest.fn().mockResolvedValue(true);
+    const getNumberId = jest.fn().mockResolvedValue({ _serialized: '529934031058@c.us' });
+    const sendMessage = jest.fn().mockRejectedValue(new Error('No LID for user'));
+    const adapter = readyWithStore({ pupPage: { evaluate }, getNumberId, sendMessage }, makeStore(remember));
+
+    await expect(adapter.sendTransientTextMessage('529934031058@c.us', 'OTP 123456')).rejects.toMatchObject({
+      name: 'TransientTransportUnavailableError',
+      deliveryUncertain: false,
+    } satisfies Partial<TransientTransportUnavailableError>);
+
+    expect(getNumberId).toHaveBeenCalledTimes(1);
+    expect(sendMessage).toHaveBeenCalledTimes(1);
+    expect(remember).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['a different phone @c.us', '967711111111@c.us'],
+    ['a group id', '120363000000000@g.us'],
+    ['a malformed lid', 'not-numeric@lid'],
+  ])('rejects %s returned by canonical lookup before sending', async (_label, resolvedId) => {
+    const evaluate = jest.fn().mockResolvedValue(false);
+    const getNumberId = jest.fn().mockResolvedValue({ _serialized: resolvedId });
+    const sendMessage = jest.fn();
+    const adapter = readyWithStore({ pupPage: { evaluate }, getNumberId, sendMessage }, makeStore(jest.fn()));
+
+    await expect(adapter.sendTransientTextMessage('529934031058@c.us', 'OTP 123456')).rejects.toMatchObject({
+      name: 'TransientTransportUnavailableError',
+      deliveryUncertain: false,
+    } satisfies Partial<TransientTransportUnavailableError>);
+
+    expect(sendMessage).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['a missing message id', { timestamp: 1700000001 }],
+    ['an empty message id', { id: { _serialized: '' }, timestamp: 1700000001 }],
+    ['a whitespace-only message id', { id: { _serialized: '   ' }, timestamp: 1700000001 }],
+    ['a missing timestamp', { id: { _serialized: 'OUT1' } }],
+    ['a non-finite timestamp', { id: { _serialized: 'OUT1' }, timestamp: Number.NaN }],
+    ['an infinite timestamp', { id: { _serialized: 'OUT1' }, timestamp: Number.POSITIVE_INFINITY }],
+    ['a non-positive timestamp', { id: { _serialized: 'OUT1' }, timestamp: 0 }],
+    ['a negative timestamp', { id: { _serialized: 'OUT1' }, timestamp: -1 }],
+  ])('marks %s as uncertain after exactly one send', async (_label, invalidMessage) => {
+    const evaluate = jest.fn().mockResolvedValue(true);
+    const sendMessage = jest.fn().mockResolvedValue(invalidMessage);
+    const adapter = readyWithStore(
+      { pupPage: { evaluate }, sendMessage },
+      makeStore(jest.fn().mockResolvedValue(undefined)),
+    );
+
+    await expect(adapter.sendTransientTextMessage('529934031058@c.us', 'OTP 123456')).rejects.toMatchObject({
+      name: 'TransientTransportUnavailableError',
+      deliveryUncertain: true,
+    } satisfies Partial<TransientTransportUnavailableError>);
+
+    expect(sendMessage).toHaveBeenCalledTimes(1);
+  });
+
   it('does not retry when whatsapp-web.js returns no message model after entering the send path', async () => {
     const remember = jest.fn().mockResolvedValue(undefined);
     const getNumberId = jest.fn().mockResolvedValue({ _serialized: '159442138038327@lid' });

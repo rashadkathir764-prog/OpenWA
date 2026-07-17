@@ -325,6 +325,36 @@ describe('MessageService', () => {
       });
     });
 
+    it.each([
+      ['missing id', { timestamp: 1706868000 }],
+      ['empty id', { id: '', timestamp: 1706868000 }],
+      ['whitespace-only id', { id: '   ', timestamp: 1706868000 }],
+      ['missing timestamp', { id: 'wa-msg-1' }],
+      ['non-finite timestamp', { id: 'wa-msg-1', timestamp: Number.NaN }],
+      ['infinite timestamp', { id: 'wa-msg-1', timestamp: Number.POSITIVE_INFINITY }],
+      ['non-positive timestamp', { id: 'wa-msg-1', timestamp: 0 }],
+      ['negative timestamp', { id: 'wa-msg-1', timestamp: -1 }],
+    ])('treats an engine acknowledgement with %s as delivery-uncertain', async (_label, invalidResult) => {
+      mockEngine.sendTransientTextMessage.mockResolvedValueOnce(invalidResult);
+
+      await expect(
+        service.sendTransientText('sess-1', {
+          chatId: '967700000001@c.us',
+          text: 'OTP 123456',
+        }),
+      ).rejects.toMatchObject({
+        status: 503,
+        response: { code: 'DELIVERY_UNCERTAIN' },
+      });
+
+      expect(mockEngine.sendTransientTextMessage).toHaveBeenCalledTimes(1);
+      expect(transientRegistry.cancel).not.toHaveBeenCalled();
+      expect(transientRegistry.retainUncertain).toHaveBeenCalledWith({
+        id: 'claim-1',
+        fingerprint: 'digest-1',
+      });
+    });
+
     it('rejects a concurrent transient send immediately so requests cannot accumulate per session', async () => {
       let release!: (value: typeof mockEngineResult) => void;
       mockEngine.sendTransientTextMessage.mockImplementationOnce(

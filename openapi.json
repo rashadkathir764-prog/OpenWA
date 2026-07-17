@@ -6230,11 +6230,14 @@
         "properties": {
           "messageId": {
             "type": "string",
-            "example": "true_628123456789@c.us_3EB0123456789"
+            "example": "true_628123456789@c.us_3EB0123456789",
+            "minLength": 1,
+            "pattern": ".*\\S.*"
           },
           "timestamp": {
             "type": "number",
-            "example": 1706868000
+            "example": 1706868000,
+            "minimum": 1
           },
           "deliveryStatus": {
             "type": "string",

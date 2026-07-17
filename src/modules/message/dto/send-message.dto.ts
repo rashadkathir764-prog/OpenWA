@@ -148,7 +148,17 @@ export class MessageResponseDto {
   timestamp: number;
 }
 
-export class TransientMessageResponseDto extends MessageResponseDto {
+export class TransientMessageResponseDto {
+  @ApiProperty({
+    example: 'true_628123456789@c.us_3EB0123456789',
+    minLength: 1,
+    pattern: '.*\\S.*',
+  })
+  messageId: string;
+
+  @ApiProperty({ example: 1706868000, minimum: 1 })
+  timestamp: number;
+
   @ApiProperty({
     enum: ['SENT'],
     description: 'The private transient sender awaited WhatsApp Web send acceptance.',

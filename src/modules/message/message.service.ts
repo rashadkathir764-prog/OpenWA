@@ -122,6 +122,17 @@ export class MessageService {
     try {
       claim = this.transientMessageRegistry.reserve(sessionId, dto.text);
       const result = await engine.sendTransientTextMessage(dto.chatId, dto.text);
+      if (
+        typeof result?.id !== 'string' ||
+        result.id.trim().length === 0 ||
+        typeof result.timestamp !== 'number' ||
+        !Number.isFinite(result.timestamp) ||
+        result.timestamp <= 0
+      ) {
+        // The engine entered its send path but did not prove a complete
+        // acknowledgement. Preserve the suppression tombstone and never retry.
+        throw new TransientTransportUnavailableError('Transient send acknowledgement is incomplete', true);
+      }
       return {
         messageId: result.id,
         timestamp: result.timestamp,
