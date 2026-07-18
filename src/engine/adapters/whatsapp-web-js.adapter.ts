@@ -256,8 +256,6 @@ export const TRANSIENT_CAPABILITY_STABILIZATION_MS = 30_000;
 export const TRANSIENT_SEND_DEADLINE_MS = 10_000;
 /** A NoLid fallback is exceptional and must never turn into the old multi-minute getNumberId hang. */
 export const TRANSIENT_LID_RESOLUTION_TIMEOUT_MS = 1_500;
-/** A read-only chat lookup separates pre-send address failure from an ambiguous post-send result. */
-export const TRANSIENT_RECIPIENT_LOOKUP_TIMEOUT_MS = 1_500;
 
 /**
  * A WhatsApp server acknowledgement (ACK 1) is not proof that the recipient's
@@ -278,8 +276,12 @@ interface TransientAckSnapshot {
   expiresAt: number;
 }
 
+type TransientConfirmedAck = 'delivered' | 'read';
+type TransientRouteClass = 'DIRECT_C_US' | 'FALLBACK_LID';
+type TransientAckResult = 'DELIVERED' | 'READ' | 'FAILED' | 'UNCONFIRMED' | 'NOT_OBSERVED';
+
 interface TransientAckWaiter {
-  resolve: () => void;
+  resolve: (status: TransientConfirmedAck) => void;
   reject: (error: TransientTransportUnavailableError) => void;
   timer: ReturnType<typeof setTimeout>;
 }
@@ -891,33 +893,6 @@ export class WhatsAppWebJsAdapter extends EventEmitter implements IWhatsAppEngin
     }
   }
 
-  /** Inspect only the existence bit in Node; upstream may materialize its latest chat internally but never sends. */
-  private async hasTransientChat(chatId: string): Promise<boolean> {
-    const page = (
-      this.client as unknown as {
-        pupPage?: {
-          evaluate: <T>(fn: (id: string) => Promise<T>, id: string) => Promise<T>;
-        };
-      }
-    )?.pupPage;
-    if (!page) {
-      throw new Error('Transient WhatsApp page is unavailable');
-    }
-    return page.evaluate(async id => {
-      const wwebjs = (
-        window as unknown as {
-          WWebJS?: {
-            getChat: (chatId: string, options: { getAsModel: false }) => Promise<unknown>;
-          };
-        }
-      ).WWebJS;
-      if (!wwebjs?.getChat) {
-        throw new Error('Transient WhatsApp runtime is unavailable');
-      }
-      return Boolean(await wwebjs.getChat(id, { getAsModel: false }));
-    }, chatId);
-  }
-
   /** Mark this generation unhealthy and invoke the force-recovery callback exactly once. */
   private reportTransientUnresponsive(reason: string): void {
     if (this.transientUnresponsiveReported || this.tearingDown) return;
@@ -931,6 +906,16 @@ export class WhatsAppWebJsAdapter extends EventEmitter implements IWhatsAppEngin
     }
     this.logger.warn('Transient WhatsApp runtime became unresponsive; requesting force recovery');
     this.callbacks.onUnresponsive?.(reason);
+  }
+
+  private logTransientRouteOutcome(routeClass: TransientRouteClass, ackResult: TransientAckResult): void {
+    // This is intentionally a fixed vocabulary. Never add the recipient,
+    // message body, OTP, message id, or raw WhatsApp error to this event.
+    this.logger.log('Transient text route outcome', {
+      action: 'transient_route_outcome',
+      routeClass,
+      ackResult,
+    });
   }
 
   private transientAckRank(status: DeliveryStatus): number {
@@ -1020,18 +1005,18 @@ export class WhatsAppWebJsAdapter extends EventEmitter implements IWhatsAppEngin
     const waiter = this.transientAckWaiters.get(messageId);
     if (!waiter) return;
     if (status === 'delivered' || status === 'read') {
-      waiter.resolve();
+      waiter.resolve(status);
     } else if (status === 'failed') {
       waiter.reject(new TransientTransportUnavailableError('Transient delivery was rejected', false, true));
     }
   }
 
-  private async waitForTransientDelivery(messageId: string, deadlineAt: number): Promise<void> {
+  private async waitForTransientDelivery(messageId: string, deadlineAt: number): Promise<TransientConfirmedAck> {
     this.pruneTransientAckSnapshots();
     const current = this.transientAckSnapshots.get(messageId)?.status;
     if (current === 'delivered' || current === 'read') {
       this.transientAckSnapshots.delete(messageId);
-      return;
+      return current;
     }
     if (current === 'failed') {
       this.transientAckSnapshots.delete(messageId);
@@ -1039,14 +1024,14 @@ export class WhatsAppWebJsAdapter extends EventEmitter implements IWhatsAppEngin
     }
 
     const remainingMs = Math.max(1, deadlineAt - Date.now());
-    await new Promise<void>((resolve, reject) => {
-      const finish = (outcome?: TransientTransportUnavailableError): void => {
+    return new Promise<TransientConfirmedAck>((resolve, reject) => {
+      const finish = (outcome?: TransientTransportUnavailableError, status?: TransientConfirmedAck): void => {
         const waiter = this.transientAckWaiters.get(messageId);
         if (waiter) clearTimeout(waiter.timer);
         this.transientAckWaiters.delete(messageId);
         this.transientAckSnapshots.delete(messageId);
         if (outcome) reject(outcome);
-        else resolve();
+        else if (status) resolve(status);
       };
       const timer = setTimeout(
         () =>
@@ -1057,7 +1042,7 @@ export class WhatsAppWebJsAdapter extends EventEmitter implements IWhatsAppEngin
       );
       timer.unref?.();
       this.transientAckWaiters.set(messageId, {
-        resolve: () => finish(),
+        resolve: status => finish(undefined, status),
         reject: error => finish(error),
         timer,
       });
@@ -1066,7 +1051,7 @@ export class WhatsAppWebJsAdapter extends EventEmitter implements IWhatsAppEngin
       // subscribe-and-recheck pattern makes the race contract explicit and
       // robust if this method later gains an awaited step.
       const latest = this.transientAckSnapshots.get(messageId)?.status;
-      if (latest === 'delivered' || latest === 'read') finish();
+      if (latest === 'delivered' || latest === 'read') finish(undefined, latest);
       else if (latest === 'failed') {
         finish(new TransientTransportUnavailableError('Transient delivery was rejected', false, true));
       }
@@ -1381,7 +1366,12 @@ export class WhatsAppWebJsAdapter extends EventEmitter implements IWhatsAppEngin
         throw new TransientTransportUnavailableError('Transient NoLid resolution is unavailable');
       }
     };
-    const send = async (to: string): Promise<MessageResult> => {
+    const ackResultForError = (error: unknown): TransientAckResult => {
+      if (!(error instanceof TransientTransportUnavailableError)) return 'NOT_OBSERVED';
+      if (error.deliveryUncertain) return 'UNCONFIRMED';
+      return error.sendEntered ? 'FAILED' : 'NOT_OBSERVED';
+    };
+    const send = async (to: string): Promise<{ result: MessageResult; ackResult: 'DELIVERED' | 'READ' }> => {
       // Body-HMAC matching is needed only while sendMessage has not exposed
       // its message id and an ACK can race ahead of that result. Keeping it
       // active through the later device-ACK wait could incorrectly capture
@@ -1427,8 +1417,11 @@ export class WhatsAppWebJsAdapter extends EventEmitter implements IWhatsAppEngin
         this.endTransientAckCapture(transientFingerprint);
       }
       try {
-        await this.waitForTransientDelivery(messageId, deadlineAt);
-        return { id: messageId, timestamp };
+        const confirmedAck = await this.waitForTransientDelivery(messageId, deadlineAt);
+        return {
+          result: { id: messageId, timestamp },
+          ackResult: confirmedAck === 'read' ? 'READ' : 'DELIVERED',
+        };
       } catch (acknowledgementError) {
         if (acknowledgementError instanceof TransientTransportUnavailableError) {
           throw acknowledgementError;
@@ -1437,78 +1430,62 @@ export class WhatsAppWebJsAdapter extends EventEmitter implements IWhatsAppEngin
       }
     };
 
-    let result: MessageResult;
-    let to = chatId;
+    let outcome: Awaited<ReturnType<typeof send>>;
+    let routeClass: TransientRouteClass = 'DIRECT_C_US';
     try {
-      // whatsapp-web.js collapses two materially different outcomes into an
-      // undefined send result: no chat before sending, and no message model
-      // after sending. A bounded, non-send lookup disambiguates the former so
-      // only a proven pre-send address failure may resolve to @lid and retry.
-      const hasDirectChat = Boolean(
-        await this.withTransientTimeout(
-          this.hasTransientChat(chatId),
-          Math.min(TRANSIENT_RECIPIENT_LOOKUP_TIMEOUT_MS, remainingMs()),
-          'recipient lookup',
-        ),
-      );
-      if (!hasDirectChat) {
-        to = await resolveCanonicalRecipient();
-      }
-    } catch (lookupError) {
-      if (lookupError instanceof TransientOperationTimeoutError) {
-        this.reportTransientUnresponsive('Transient recipient lookup timed out');
-      }
-      if (lookupError instanceof TransientTransportUnavailableError) {
-        throw lookupError;
-      }
-      throw new TransientTransportUnavailableError('Transient recipient lookup is unavailable');
-    }
-
-    try {
-      result = await send(to);
+      // The neutral phone WID is always the first send target, including a
+      // recipient with no local chat. A read-only chat lookup is not delivery
+      // evidence and must not redirect a fresh recipient to @lid pre-emptively.
+      outcome = await send(chatId);
     } catch (error) {
       if (error instanceof TransientOperationTimeoutError) {
+        this.logTransientRouteOutcome(routeClass, ackResultForError(error));
         this.reportTransientUnresponsive('Transient send timed out');
         throw error;
       }
       if (error instanceof TransientTransportUnavailableError) {
+        this.logTransientRouteOutcome(routeClass, ackResultForError(error));
         throw error;
       }
       if (!isNoLidForUserError(error)) {
         // whatsapp-web.js has already entered its send path. A CDP/ProtocolError
         // can race with WhatsApp accepting the message, so a missing
         // acknowledgement is not a definitive rejection.
+        this.logTransientRouteOutcome(routeClass, 'UNCONFIRMED');
         throw new TransientTransportUnavailableError('Transient send acknowledgement is unavailable', true);
       }
 
-      if (to !== chatId) {
-        throw new TransientTransportUnavailableError('Transient recipient canonical resolution is unavailable');
-      }
+      this.logTransientRouteOutcome(routeClass, 'NOT_OBSERVED');
       const fresh = await resolveCanonicalRecipient();
-      if (fresh === to) {
-        // The first send already entered whatsapp-web.js. Retrying the same
-        // address after No LID could duplicate an OTP without changing the
-        // failure condition.
+      if (fresh === chatId) {
+        // Retrying the same address after No LID cannot change the failure
+        // condition. Only a distinct, validated @lid enables the one fallback.
         throw new TransientTransportUnavailableError('Transient recipient canonical resolution is unavailable');
       }
+      routeClass = 'FALLBACK_LID';
       try {
-        result = await send(fresh);
+        outcome = await send(fresh);
       } catch (retryError) {
         if (retryError instanceof TransientOperationTimeoutError) {
+          this.logTransientRouteOutcome(routeClass, ackResultForError(retryError));
           this.reportTransientUnresponsive('Transient retry timed out');
           throw retryError;
         }
         if (isNoLidForUserError(retryError)) {
+          this.logTransientRouteOutcome(routeClass, 'NOT_OBSERVED');
           throw new TransientTransportUnavailableError('Transient canonical recipient is unavailable');
         }
         if (retryError instanceof TransientTransportUnavailableError) {
+          this.logTransientRouteOutcome(routeClass, ackResultForError(retryError));
           throw retryError;
         }
+        this.logTransientRouteOutcome(routeClass, 'UNCONFIRMED');
         throw new TransientTransportUnavailableError('Transient retry acknowledgement is unavailable', true);
       }
     }
 
-    return result;
+    this.logTransientRouteOutcome(routeClass, outcome.ackResult);
+    return outcome.result;
   }
 
   async sendImageMessage(chatId: string, media: MediaInput): Promise<MessageResult> {

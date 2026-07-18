@@ -28,6 +28,11 @@ or socket fan-out. The whatsapp-web.js implementation resolves a migrated
 Only an explicit whatsapp-web.js `No LID for user` response enables one
 time-bounded `@lid` resolution and retry. The fallback is call-local: it does
 not populate the ordinary recipient cache or `lid_mappings` table.
+This ordering is a release invariant: the first attempt is always the supplied
+canonical phone `@c.us`; only that exact pre-send `No LID for user` failure may
+enable one validated, distinct numeric `@lid` fallback. An undefined or
+malformed result, timeout, protocol error, or any other ambiguous post-send
+outcome is never retried.
 
 Each session admits only one transient send at a time. A second concurrent
 request returns `503` instead of waiting behind a possibly wedged Chromium
@@ -62,6 +67,13 @@ message-id tombstone suppresses later delivery/read receipts after the request
 has completed; neither tracker stores a recipient, message body, or plaintext
 OTP. Transient ACKs therefore stay outside the ordinary log, hook, webhook,
 database, and socket lifecycle.
+
+The adapter emits one fixed-vocabulary `transient_route_outcome` event per send
+route attempt. `routeClass` is only `DIRECT_C_US` or `FALLBACK_LID`, and
+`ackResult` is only `DELIVERED`, `READ`, `FAILED`, `UNCONFIRMED`, or
+`NOT_OBSERVED`. The event never includes the recipient, message text, OTP,
+message id, or raw WhatsApp error. This is the supported production evidence
+for verifying direct-first routing without weakening the privacy boundary.
 
 `otp-readiness` does not trust the stored session status or method presence. It
 first requires both the durable row and the exact live engine generation to be

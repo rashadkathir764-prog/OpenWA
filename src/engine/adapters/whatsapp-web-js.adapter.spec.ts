@@ -1835,30 +1835,6 @@ describe('LID mapping persistence to LidMappingStore (#583 R3)', () => {
   const sentMessage = { id: { _serialized: 'OUT1' }, timestamp: 1700000001, ack: 2 };
   const makeStore = (remember: jest.Mock) => ({ remember, getCached: () => undefined, lidsForPhone: () => [] });
 
-  it('probes only chat existence with getAsModel false before a transient send', async () => {
-    const globalWithWindow = globalThis as unknown as { window?: unknown };
-    const previousWindow = globalWithWindow.window;
-    const getChat = jest.fn().mockResolvedValue({ privateModel: 'must-not-cross-the-page-boundary' });
-    globalWithWindow.window = { WWebJS: { getChat } };
-    const evaluate = jest.fn((fn: (id: string) => Promise<boolean>, id: string) => fn(id));
-    const sendMessage = jest.fn().mockResolvedValue(sentMessage);
-    const remember = jest.fn();
-
-    try {
-      await readyWithStore({ pupPage: { evaluate }, sendMessage }, makeStore(remember)).sendTransientTextMessage(
-        '529934031058@c.us',
-        'رمز التحقق 123456',
-      );
-    } finally {
-      globalWithWindow.window = previousWindow;
-    }
-
-    expect(getChat).toHaveBeenCalledWith('529934031058@c.us', { getAsModel: false });
-    await expect(evaluate.mock.results[0]?.value).resolves.toBe(true);
-    expect(sendMessage).toHaveBeenCalledTimes(1);
-    expect(remember).not.toHaveBeenCalled();
-  });
-
   it('persists phone->lid (bare digits) when a contact resolves to an @lid', async () => {
     const remember = jest.fn().mockResolvedValue(undefined);
     const getNumberId = jest.fn().mockResolvedValue({ _serialized: '159442138038327@lid' });
@@ -1870,9 +1846,8 @@ describe('LID mapping persistence to LidMappingStore (#583 R3)', () => {
   it('sends transient text directly to @c.us without caching or persisting the recipient mapping', async () => {
     const remember = jest.fn().mockResolvedValue(undefined);
     const getNumberId = jest.fn().mockResolvedValue({ _serialized: '159442138038327@lid' });
-    const evaluate = jest.fn().mockResolvedValue(true);
     const sendMessage = jest.fn().mockResolvedValue(sentMessage);
-    const adapter = readyWithStore({ pupPage: { evaluate }, getNumberId, sendMessage }, makeStore(remember));
+    const adapter = readyWithStore({ getNumberId, sendMessage }, makeStore(remember));
 
     await adapter.sendTransientTextMessage('529934031058@c.us', 'رمز التحقق 123456');
 
@@ -1882,7 +1857,6 @@ describe('LID mapping persistence to LidMappingStore (#583 R3)', () => {
       waitUntilMsgSent: true,
     });
     expect(getNumberId).not.toHaveBeenCalled();
-    expect(evaluate).toHaveBeenCalledWith(expect.any(Function), '529934031058@c.us');
     expect(remember).not.toHaveBeenCalled();
     expect((adapter as unknown as { resolvedSendIds: Map<string, string> }).resolvedSendIds.size).toBe(0);
   });
@@ -1890,12 +1864,14 @@ describe('LID mapping persistence to LidMappingStore (#583 R3)', () => {
   it('resolves a transient recipient only after No LID for user and retries once without retention', async () => {
     const remember = jest.fn().mockResolvedValue(undefined);
     const getNumberId = jest.fn().mockResolvedValue({ _serialized: '159442138038327@lid' });
-    const evaluate = jest.fn().mockResolvedValue(true);
     const sendMessage = jest
       .fn()
       .mockRejectedValueOnce(new Error('No LID for user'))
       .mockResolvedValueOnce(sentMessage);
-    const adapter = readyWithStore({ pupPage: { evaluate }, getNumberId, sendMessage }, makeStore(remember));
+    const adapter = readyWithStore({ getNumberId, sendMessage }, makeStore(remember));
+    const log = jest
+      .spyOn((adapter as unknown as { logger: { log: (...args: unknown[]) => void } }).logger, 'log')
+      .mockImplementation(() => undefined);
 
     await adapter.sendTransientTextMessage('529934031058@c.us', 'رمز التحقق 123456');
 
@@ -1913,9 +1889,24 @@ describe('LID mapping persistence to LidMappingStore (#583 R3)', () => {
     expect(getNumberId).toHaveBeenCalledWith('529934031058');
     expect(remember).not.toHaveBeenCalled();
     expect((adapter as unknown as { resolvedSendIds: Map<string, string> }).resolvedSendIds.size).toBe(0);
+    expect(log).toHaveBeenNthCalledWith(1, 'Transient text route outcome', {
+      action: 'transient_route_outcome',
+      routeClass: 'DIRECT_C_US',
+      ackResult: 'NOT_OBSERVED',
+    });
+    expect(log).toHaveBeenNthCalledWith(2, 'Transient text route outcome', {
+      action: 'transient_route_outcome',
+      routeClass: 'FALLBACK_LID',
+      ackResult: 'DELIVERED',
+    });
+    const rendered = JSON.stringify(log.mock.calls);
+    expect(rendered).not.toContain('529934031058@c.us');
+    expect(rendered).not.toContain('رمز التحقق 123456');
+    expect(rendered).not.toContain('OUT1');
+    expect(rendered).not.toContain('No LID for user');
   });
 
-  it('resolves before sending when the direct @c.us chat is absent and sends only once to @lid', async () => {
+  it('attempts the neutral @c.us recipient first even when no direct chat exists', async () => {
     const remember = jest.fn().mockResolvedValue(undefined);
     const evaluate = jest.fn().mockResolvedValue(false);
     const getNumberId = jest.fn().mockResolvedValue({ _serialized: '159442138038327@lid' });
@@ -1927,31 +1918,8 @@ describe('LID mapping persistence to LidMappingStore (#583 R3)', () => {
       timestamp: 1700000001,
     });
 
-    expect(evaluate).toHaveBeenCalledTimes(1);
-    expect(getNumberId).toHaveBeenCalledWith('529934031058');
-    expect(sendMessage).toHaveBeenCalledTimes(1);
-    expect(sendMessage).toHaveBeenCalledWith('159442138038327@lid', 'رمز التحقق 123456', {
-      linkPreview: false,
-      sendSeen: false,
-      waitUntilMsgSent: true,
-    });
-    expect(remember).not.toHaveBeenCalled();
-  });
-
-  it('sends once to a server-confirmed non-migrated @c.us when the direct chat is absent', async () => {
-    const remember = jest.fn().mockResolvedValue(undefined);
-    const evaluate = jest.fn().mockResolvedValue(false);
-    const getNumberId = jest.fn().mockResolvedValue({ _serialized: '529934031058@c.us' });
-    const sendMessage = jest.fn().mockResolvedValue(sentMessage);
-    const adapter = readyWithStore({ pupPage: { evaluate }, getNumberId, sendMessage }, makeStore(remember));
-
-    await expect(adapter.sendTransientTextMessage('529934031058@c.us', 'رمز التحقق 123456')).resolves.toEqual({
-      id: 'OUT1',
-      timestamp: 1700000001,
-    });
-
-    expect(evaluate).toHaveBeenCalledTimes(1);
-    expect(getNumberId).toHaveBeenCalledWith('529934031058');
+    expect(evaluate).not.toHaveBeenCalled();
+    expect(getNumberId).not.toHaveBeenCalled();
     expect(sendMessage).toHaveBeenCalledTimes(1);
     expect(sendMessage).toHaveBeenCalledWith('529934031058@c.us', 'رمز التحقق 123456', {
       linkPreview: false,
@@ -1961,12 +1929,55 @@ describe('LID mapping persistence to LidMappingStore (#583 R3)', () => {
     expect(remember).not.toHaveBeenCalled();
   });
 
-  it('rejects an absent unregistered recipient before entering the send path', async () => {
+  it('logs only the safe transient route class and ACK result', async () => {
+    const recipient = '529934031058@c.us';
+    const text = 'رمز التحقق 123456';
+    const sendMessage = jest.fn().mockResolvedValue(sentMessage);
+    const adapter = readyWithStore({ sendMessage }, makeStore(jest.fn()));
+    const log = jest
+      .spyOn((adapter as unknown as { logger: { log: (...args: unknown[]) => void } }).logger, 'log')
+      .mockImplementation(() => undefined);
+
+    await adapter.sendTransientTextMessage(recipient, text);
+
+    expect(log).toHaveBeenCalledWith('Transient text route outcome', {
+      action: 'transient_route_outcome',
+      routeClass: 'DIRECT_C_US',
+      ackResult: 'DELIVERED',
+    });
+    const rendered = JSON.stringify(log.mock.calls);
+    expect(rendered).not.toContain(recipient);
+    expect(rendered).not.toContain(text);
+    expect(rendered).not.toContain('OUT1');
+    expect(rendered).not.toContain('No LID for user');
+  });
+
+  it('does not resolve a recipient after a successful direct @c.us send', async () => {
     const remember = jest.fn().mockResolvedValue(undefined);
-    const evaluate = jest.fn().mockResolvedValue(false);
+    const getNumberId = jest.fn().mockResolvedValue({ _serialized: '529934031058@c.us' });
+    const sendMessage = jest.fn().mockResolvedValue(sentMessage);
+    const adapter = readyWithStore({ getNumberId, sendMessage }, makeStore(remember));
+
+    await expect(adapter.sendTransientTextMessage('529934031058@c.us', 'رمز التحقق 123456')).resolves.toEqual({
+      id: 'OUT1',
+      timestamp: 1700000001,
+    });
+
+    expect(getNumberId).not.toHaveBeenCalled();
+    expect(sendMessage).toHaveBeenCalledTimes(1);
+    expect(sendMessage).toHaveBeenCalledWith('529934031058@c.us', 'رمز التحقق 123456', {
+      linkPreview: false,
+      sendSeen: false,
+      waitUntilMsgSent: true,
+    });
+    expect(remember).not.toHaveBeenCalled();
+  });
+
+  it('rejects an unregistered recipient after one explicit No LID direct failure', async () => {
+    const remember = jest.fn().mockResolvedValue(undefined);
     const getNumberId = jest.fn().mockResolvedValue(null);
-    const sendMessage = jest.fn();
-    const adapter = readyWithStore({ pupPage: { evaluate }, getNumberId, sendMessage }, makeStore(remember));
+    const sendMessage = jest.fn().mockRejectedValue(new Error('No LID for user'));
+    const adapter = readyWithStore({ getNumberId, sendMessage }, makeStore(remember));
 
     await expect(adapter.sendTransientTextMessage('529934031058@c.us', 'OTP 123456')).rejects.toMatchObject({
       name: 'TransientTransportUnavailableError',
@@ -1974,16 +1985,20 @@ describe('LID mapping persistence to LidMappingStore (#583 R3)', () => {
     } satisfies Partial<TransientTransportUnavailableError>);
 
     expect(getNumberId).toHaveBeenCalledWith('529934031058');
-    expect(sendMessage).not.toHaveBeenCalled();
+    expect(sendMessage).toHaveBeenCalledTimes(1);
+    expect(sendMessage).toHaveBeenCalledWith('529934031058@c.us', 'OTP 123456', {
+      linkPreview: false,
+      sendSeen: false,
+      waitUntilMsgSent: true,
+    });
     expect(remember).not.toHaveBeenCalled();
   });
 
   it('marks a missing acknowledgement uncertain after one send to a confirmed non-migrated @c.us', async () => {
     const remember = jest.fn().mockResolvedValue(undefined);
-    const evaluate = jest.fn().mockResolvedValue(false);
     const getNumberId = jest.fn().mockResolvedValue({ _serialized: '529934031058@c.us' });
     const sendMessage = jest.fn().mockResolvedValue(undefined);
-    const adapter = readyWithStore({ pupPage: { evaluate }, getNumberId, sendMessage }, makeStore(remember));
+    const adapter = readyWithStore({ getNumberId, sendMessage }, makeStore(remember));
 
     await expect(adapter.sendTransientTextMessage('529934031058@c.us', 'OTP 123456')).rejects.toMatchObject({
       name: 'TransientTransportUnavailableError',
@@ -2020,18 +2035,18 @@ describe('LID mapping persistence to LidMappingStore (#583 R3)', () => {
     ['a different phone @c.us', '967711111111@c.us'],
     ['a group id', '120363000000000@g.us'],
     ['a malformed lid', 'not-numeric@lid'],
-  ])('rejects %s returned by canonical lookup before sending', async (_label, resolvedId) => {
-    const evaluate = jest.fn().mockResolvedValue(false);
+  ])('rejects %s returned after an explicit No LID failure without retrying', async (_label, resolvedId) => {
     const getNumberId = jest.fn().mockResolvedValue({ _serialized: resolvedId });
-    const sendMessage = jest.fn();
-    const adapter = readyWithStore({ pupPage: { evaluate }, getNumberId, sendMessage }, makeStore(jest.fn()));
+    const sendMessage = jest.fn().mockRejectedValue(new Error('No LID for user'));
+    const adapter = readyWithStore({ getNumberId, sendMessage }, makeStore(jest.fn()));
 
     await expect(adapter.sendTransientTextMessage('529934031058@c.us', 'OTP 123456')).rejects.toMatchObject({
       name: 'TransientTransportUnavailableError',
       deliveryUncertain: false,
     } satisfies Partial<TransientTransportUnavailableError>);
 
-    expect(sendMessage).not.toHaveBeenCalled();
+    expect(getNumberId).toHaveBeenCalledWith('529934031058');
+    expect(sendMessage).toHaveBeenCalledTimes(1);
   });
 
   it.each([
@@ -2062,16 +2077,14 @@ describe('LID mapping persistence to LidMappingStore (#583 R3)', () => {
   it('does not retry when whatsapp-web.js returns no message model after entering the send path', async () => {
     const remember = jest.fn().mockResolvedValue(undefined);
     const getNumberId = jest.fn().mockResolvedValue({ _serialized: '159442138038327@lid' });
-    const evaluate = jest.fn().mockResolvedValue(true);
     const sendMessage = jest.fn().mockResolvedValue(undefined);
-    const adapter = readyWithStore({ pupPage: { evaluate }, getNumberId, sendMessage }, makeStore(remember));
+    const adapter = readyWithStore({ getNumberId, sendMessage }, makeStore(remember));
 
     await expect(adapter.sendTransientTextMessage('529934031058@c.us', 'رمز التحقق 123456')).rejects.toMatchObject({
       name: 'TransientTransportUnavailableError',
       deliveryUncertain: true,
     } satisfies Partial<TransientTransportUnavailableError>);
 
-    expect(evaluate).toHaveBeenCalledWith(expect.any(Function), '529934031058@c.us');
     expect(getNumberId).not.toHaveBeenCalled();
     expect(sendMessage).toHaveBeenCalledTimes(1);
     expect(remember).not.toHaveBeenCalled();
@@ -2273,10 +2286,18 @@ describe('WhatsAppWebJsAdapter transient OTP liveness and deadlines', () => {
       pupPage: { evaluate: jest.fn().mockResolvedValue(true) },
       sendMessage: jest.fn().mockResolvedValue({ id: { _serialized: 'OTP-OUT-3' }, timestamp: 1700000003, ack: 3 }),
     });
+    const log = jest
+      .spyOn((adapter as unknown as { logger: { log: (...args: unknown[]) => void } }).logger, 'log')
+      .mockImplementation(() => undefined);
 
     await expect(adapter.sendTransientTextMessage('967700000001@c.us', 'OTP 123456')).resolves.toEqual({
       id: 'OTP-OUT-3',
       timestamp: 1700000003,
+    });
+    expect(log).toHaveBeenCalledWith('Transient text route outcome', {
+      action: 'transient_route_outcome',
+      routeClass: 'DIRECT_C_US',
+      ackResult: 'READ',
     });
   });
 
@@ -2317,23 +2338,22 @@ describe('WhatsAppWebJsAdapter transient OTP liveness and deadlines', () => {
     expect(adapter.getStatus()).toBe(EngineStatus.READY);
   });
 
-  it('bounds a hung recipient lookup and never enters the send path', async () => {
-    jest.useFakeTimers();
+  it('does not let an unavailable chat lookup block the direct @c.us send path', async () => {
     const onUnresponsive = jest.fn();
-    const sendMessage = jest.fn();
-    const adapter = makeReady(
-      { pupPage: { evaluate: jest.fn(() => new Promise(() => undefined)) }, sendMessage },
-      onUnresponsive,
-    );
+    const evaluate = jest.fn(() => new Promise(() => undefined));
+    const sendMessage = jest
+      .fn()
+      .mockResolvedValue({ id: { _serialized: 'OTP-DIRECT-NO-CHAT' }, timestamp: 1700000006, ack: 2 });
+    const adapter = makeReady({ pupPage: { evaluate }, sendMessage }, onUnresponsive);
 
-    const lookup = adapter.sendTransientTextMessage('967700000001@c.us', 'OTP 123456');
-    const rejection = expect(lookup).rejects.toThrow(/unavailable|timed out/i);
-    await jest.advanceTimersByTimeAsync(2_000);
-
-    await rejection;
-    expect(sendMessage).not.toHaveBeenCalled();
-    expect(onUnresponsive).toHaveBeenCalledTimes(1);
-    expect(adapter.getStatus()).toBe(EngineStatus.DISCONNECTED);
+    await expect(adapter.sendTransientTextMessage('967700000001@c.us', 'OTP 123456')).resolves.toEqual({
+      id: 'OTP-DIRECT-NO-CHAT',
+      timestamp: 1700000006,
+    });
+    expect(evaluate).not.toHaveBeenCalled();
+    expect(sendMessage).toHaveBeenCalledWith('967700000001@c.us', 'OTP 123456', expect.any(Object));
+    expect(onUnresponsive).not.toHaveBeenCalled();
+    expect(adapter.getStatus()).toBe(EngineStatus.READY);
   });
 
   it('marks a send-side protocol failure as uncertain without force-restarting the session', async () => {
