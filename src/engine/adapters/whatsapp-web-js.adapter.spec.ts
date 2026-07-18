@@ -20,7 +20,7 @@ import { EngineNotReadyError } from '../../common/errors/engine-not-ready.error'
 import { ChannelNotFoundError } from '../../common/errors/channel-not-found.error';
 import { ChannelMediaNotSupportedError } from '../../common/errors/channel-media-not-supported.error';
 import { TransientTransportUnavailableError } from '../../common/errors/transient-transport-unavailable.error';
-import { EngineStatus } from '../interfaces/whatsapp-engine.interface';
+import { DeliveryStatus, EngineStatus } from '../interfaces/whatsapp-engine.interface';
 import { SsrfBlockedError } from '../../common/security/ssrf-guard';
 import { fetch as undiciFetch } from 'undici';
 
@@ -1832,7 +1832,7 @@ describe('LID mapping persistence to LidMappingStore (#583 R3)', () => {
     (adapter as unknown as { client: unknown }).client = client;
     return adapter;
   };
-  const sentMessage = { id: { _serialized: 'OUT1' }, timestamp: 1700000001 };
+  const sentMessage = { id: { _serialized: 'OUT1' }, timestamp: 1700000001, ack: 2 };
   const makeStore = (remember: jest.Mock) => ({ remember, getCached: () => undefined, lidsForPhone: () => [] });
 
   it('probes only chat existence with getAsModel false before a transient send', async () => {
@@ -2174,6 +2174,147 @@ describe('WhatsAppWebJsAdapter transient OTP liveness and deadlines', () => {
     await expect(send).rejects.toThrow(/unavailable|timed out/i);
     expect(onUnresponsive).toHaveBeenCalledTimes(1);
     expect(adapter.getStatus()).toBe(EngineStatus.DISCONNECTED);
+  });
+
+  it('requires a device delivery ack and resolves when delivered arrives after the send result', async () => {
+    const adapter = makeReady({
+      pupPage: { evaluate: jest.fn().mockResolvedValue(true) },
+      sendMessage: jest.fn().mockResolvedValue({ id: { _serialized: 'OTP-OUT-1' }, timestamp: 1700000001, ack: 1 }),
+    });
+
+    const send = adapter.sendTransientTextMessage('967700000001@c.us', 'OTP 123456');
+    await Promise.resolve();
+    await Promise.resolve();
+    (
+      adapter as unknown as {
+        rememberTransientAck: (messageId: string, status: DeliveryStatus) => void;
+      }
+    ).rememberTransientAck('OTP-OUT-1', 'delivered');
+
+    await expect(send).resolves.toEqual({ id: 'OTP-OUT-1', timestamp: 1700000001 });
+  });
+
+  it('consumes a transient delivery ack internally without forwarding it to the ordinary lifecycle', async () => {
+    const client = Object.assign(new EventEmitter(), {
+      pupPage: { evaluate: jest.fn().mockResolvedValue(true) },
+      sendMessage: jest.fn().mockResolvedValue({ id: { _serialized: 'OTP-PRIVATE-1' }, timestamp: 1700000001, ack: 1 }),
+    });
+    const adapter = makeReady(client);
+    const onMessageAck = jest.fn();
+    (adapter as unknown as { callbacks: unknown }).callbacks = { onMessageAck, onUnresponsive: jest.fn() };
+    (adapter as unknown as { setupEventHandlers: () => void }).setupEventHandlers();
+
+    const send = adapter.sendTransientTextMessage('967700000001@c.us', 'OTP 123456');
+    await new Promise(resolve => setImmediate(resolve));
+
+    client.emit('message_ack', { id: { _serialized: 'ORDINARY-SAME-BODY' }, body: 'OTP 123456' }, 2);
+    expect(onMessageAck).toHaveBeenCalledWith('ORDINARY-SAME-BODY', 'delivered');
+
+    client.emit('message_ack', { id: { _serialized: 'OTP-PRIVATE-1' }, body: 'OTP 123456' }, 2);
+
+    await expect(send).resolves.toEqual({ id: 'OTP-PRIVATE-1', timestamp: 1700000001 });
+    expect(onMessageAck).toHaveBeenCalledTimes(1);
+
+    // A read receipt commonly arrives after the transient HTTP request has
+    // completed. It must remain private too.
+    client.emit('message_ack', { id: { _serialized: 'OTP-PRIVATE-1' }, body: 'OTP 123456' }, 3);
+    expect(onMessageAck).toHaveBeenCalledTimes(1);
+  });
+
+  it('suppresses a late delivery ack after a sent-only transient request timed out', async () => {
+    jest.useFakeTimers();
+    const client = Object.assign(new EventEmitter(), {
+      pupPage: { evaluate: jest.fn().mockResolvedValue(true) },
+      sendMessage: jest
+        .fn()
+        .mockResolvedValue({ id: { _serialized: 'OTP-PRIVATE-LATE' }, timestamp: 1700000001, ack: 1 }),
+    });
+    const adapter = makeReady(client);
+    const onMessageAck = jest.fn();
+    (adapter as unknown as { callbacks: unknown }).callbacks = { onMessageAck, onUnresponsive: jest.fn() };
+    (adapter as unknown as { setupEventHandlers: () => void }).setupEventHandlers();
+
+    const send = adapter.sendTransientTextMessage('967700000001@c.us', 'OTP 123456');
+    const rejection = expect(send).rejects.toMatchObject({
+      name: 'TransientTransportUnavailableError',
+      deliveryUncertain: true,
+      sendEntered: true,
+    } satisfies Partial<TransientTransportUnavailableError>);
+    await jest.advanceTimersByTimeAsync(11_000);
+    await rejection;
+
+    client.emit('message_ack', { id: { _serialized: 'OTP-PRIVATE-LATE' }, body: 'OTP 123456' }, 2);
+    expect(onMessageAck).not.toHaveBeenCalled();
+  });
+
+  it('preserves a delivered ack that races ahead of the send result', async () => {
+    let resolveSend!: (value: unknown) => void;
+    const sendResult = new Promise(resolve => {
+      resolveSend = resolve;
+    });
+    const adapter = makeReady({
+      pupPage: { evaluate: jest.fn().mockResolvedValue(true) },
+      sendMessage: jest.fn().mockReturnValue(sendResult),
+    });
+
+    const send = adapter.sendTransientTextMessage('967700000001@c.us', 'OTP 123456');
+    (
+      adapter as unknown as {
+        rememberTransientAck: (messageId: string, status: DeliveryStatus) => void;
+      }
+    ).rememberTransientAck('OTP-OUT-2', 'delivered');
+    resolveSend({ id: { _serialized: 'OTP-OUT-2' }, timestamp: 1700000002, ack: 1 });
+
+    await expect(send).resolves.toEqual({ id: 'OTP-OUT-2', timestamp: 1700000002 });
+  });
+
+  it('accepts read as proof of device delivery', async () => {
+    const adapter = makeReady({
+      pupPage: { evaluate: jest.fn().mockResolvedValue(true) },
+      sendMessage: jest.fn().mockResolvedValue({ id: { _serialized: 'OTP-OUT-3' }, timestamp: 1700000003, ack: 3 }),
+    });
+
+    await expect(adapter.sendTransientTextMessage('967700000001@c.us', 'OTP 123456')).resolves.toEqual({
+      id: 'OTP-OUT-3',
+      timestamp: 1700000003,
+    });
+  });
+
+  it('treats a failed device ack as a definitive post-send rejection', async () => {
+    const adapter = makeReady({
+      pupPage: { evaluate: jest.fn().mockResolvedValue(true) },
+      sendMessage: jest.fn().mockResolvedValue({ id: { _serialized: 'OTP-OUT-4' }, timestamp: 1700000004, ack: -1 }),
+    });
+
+    await expect(adapter.sendTransientTextMessage('967700000001@c.us', 'OTP 123456')).rejects.toMatchObject({
+      name: 'TransientTransportUnavailableError',
+      deliveryUncertain: false,
+      sendEntered: true,
+    } satisfies Partial<TransientTransportUnavailableError>);
+  });
+
+  it('keeps a server-sent-only result uncertain without force-restarting the session', async () => {
+    jest.useFakeTimers();
+    const onUnresponsive = jest.fn();
+    const adapter = makeReady(
+      {
+        pupPage: { evaluate: jest.fn().mockResolvedValue(true) },
+        sendMessage: jest.fn().mockResolvedValue({ id: { _serialized: 'OTP-OUT-5' }, timestamp: 1700000005, ack: 1 }),
+      },
+      onUnresponsive,
+    );
+
+    const send = adapter.sendTransientTextMessage('967700000001@c.us', 'OTP 123456');
+    const rejection = expect(send).rejects.toMatchObject({
+      name: 'TransientTransportUnavailableError',
+      deliveryUncertain: true,
+      sendEntered: true,
+    } satisfies Partial<TransientTransportUnavailableError>);
+    await jest.advanceTimersByTimeAsync(11_000);
+
+    await rejection;
+    expect(onUnresponsive).not.toHaveBeenCalled();
+    expect(adapter.getStatus()).toBe(EngineStatus.READY);
   });
 
   it('bounds a hung recipient lookup and never enters the send path', async () => {

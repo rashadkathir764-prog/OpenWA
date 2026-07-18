@@ -136,7 +136,7 @@ export class MessageService {
       return {
         messageId: result.id,
         timestamp: result.timestamp,
-        deliveryStatus: 'SENT',
+        deliveryStatus: 'DELIVERED',
       };
     } catch (error) {
       // sendMessage cannot be cancelled at the Promise boundary. On a send/retry timeout the engine
@@ -146,7 +146,7 @@ export class MessageService {
       if (claim) {
         if (deliveryUncertain) {
           this.transientMessageRegistry.retainUncertain(claim);
-        } else {
+        } else if (!(error instanceof TransientTransportUnavailableError && error.sendEntered)) {
           this.transientMessageRegistry.cancel(claim);
         }
       }
@@ -158,6 +158,14 @@ export class MessageService {
       this.logger.warn('Transient text delivery did not complete', {
         action: 'transient_delivery_failed',
         deliveryCode: code,
+        failureStage:
+          error instanceof TransientTransportUnavailableError
+            ? error.deliveryUncertain
+              ? 'POST_SEND_UNCERTAIN'
+              : error.sendEntered
+                ? 'POST_SEND_REJECTED'
+                : 'PRE_SEND_REJECTED'
+            : 'PRE_SEND_REJECTED',
       });
       throw this.transientDeliveryFailure(code);
     } finally {

@@ -1402,7 +1402,7 @@
         },
         "responses": {
           "201": {
-            "description": "Transient message accepted by the WhatsApp engine",
+            "description": "Transient message acknowledged as delivered to the recipient device",
             "content": {
               "application/json": {
                 "schema": {
@@ -1418,7 +1418,7 @@
             "description": "Dedicated transient sender role required"
           },
           "503": {
-            "description": "Transient transport did not produce a confirmed send acknowledgement",
+            "description": "Transient transport did not produce a confirmed device-delivery acknowledgement",
             "content": {
               "application/json": {
                 "schema": {
@@ -6242,9 +6242,9 @@
           "deliveryStatus": {
             "type": "string",
             "enum": [
-              "SENT"
+              "DELIVERED"
             ],
-            "description": "The private transient sender awaited WhatsApp Web send acceptance."
+            "description": "The private transient sender received a device delivery or read acknowledgement."
           }
         },
         "required": [

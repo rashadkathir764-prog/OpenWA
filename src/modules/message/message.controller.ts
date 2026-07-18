@@ -86,14 +86,14 @@ export class MessageController {
   @ApiParam({ name: 'sessionId', description: 'Session ID' })
   @ApiResponse({
     status: 201,
-    description: 'Transient message accepted by the WhatsApp engine',
+    description: 'Transient message acknowledged as delivered to the recipient device',
     type: TransientMessageResponseDto,
   })
   @ApiResponse({ status: 400, description: 'Invalid individual recipient or request body' })
   @ApiResponse({ status: 403, description: 'Dedicated transient sender role required' })
   @ApiResponse({
     status: 503,
-    description: 'Transient transport did not produce a confirmed send acknowledgement',
+    description: 'Transient transport did not produce a confirmed device-delivery acknowledgement',
     schema: {
       type: 'object',
       required: ['statusCode', 'code', 'message'],

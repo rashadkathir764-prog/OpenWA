@@ -9,7 +9,7 @@ describe('MessageController transient send contract', () => {
     sendTransientText: jest.fn().mockResolvedValue({
       messageId: 'wa-1',
       timestamp: 123,
-      deliveryStatus: 'SENT',
+      deliveryStatus: 'DELIVERED',
     }),
   };
   const controller = new MessageController(messageService as never, {} as never);
@@ -30,7 +30,7 @@ describe('MessageController transient send contract', () => {
     await expect(handler.call(controller, 'sess-1', dto)).resolves.toEqual({
       messageId: 'wa-1',
       timestamp: 123,
-      deliveryStatus: 'SENT',
+      deliveryStatus: 'DELIVERED',
     });
     expect(messageService.sendTransientText).toHaveBeenCalledWith('sess-1', dto);
   });

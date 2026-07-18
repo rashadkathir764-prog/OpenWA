@@ -1,4 +1,5 @@
 import { EventEmitter } from 'events';
+import { createHmac, randomBytes } from 'crypto';
 import { Client, LocalAuth, MessageMedia, MessageTypes, WAState, type Message } from 'whatsapp-web.js';
 import * as qrcode from 'qrcode';
 import * as path from 'path';
@@ -258,6 +259,31 @@ export const TRANSIENT_LID_RESOLUTION_TIMEOUT_MS = 1_500;
 /** A read-only chat lookup separates pre-send address failure from an ambiguous post-send result. */
 export const TRANSIENT_RECIPIENT_LOOKUP_TIMEOUT_MS = 1_500;
 
+/**
+ * A WhatsApp server acknowledgement (ACK 1) is not proof that the recipient's
+ * device received a security code. Keep the delivery wait within the overall
+ * transient-send deadline so callers can fail closed without holding an HTTP
+ * request indefinitely.
+ */
+const TRANSIENT_ACK_SNAPSHOT_TTL_MS = TRANSIENT_SEND_DEADLINE_MS + 5_000;
+const TRANSIENT_ACK_SNAPSHOT_LIMIT = 256;
+// Delivery/read receipts can arrive well after the HTTP request has completed.
+// Keep only a keyed digest of confirmed transient message ids so those late
+// receipts never enter the ordinary log/hook/webhook/socket lifecycle.
+const TRANSIENT_ACK_SUPPRESSION_TTL_MS = 24 * 60 * 60_000;
+const TRANSIENT_ACK_SUPPRESSION_LIMIT = 10_000;
+
+interface TransientAckSnapshot {
+  status: DeliveryStatus;
+  expiresAt: number;
+}
+
+interface TransientAckWaiter {
+  resolve: () => void;
+  reject: (error: TransientTransportUnavailableError) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
 /** Identifies a local wall-clock timeout so only a truly hung runtime is force-recovered. */
 class TransientOperationTimeoutError extends TransientTransportUnavailableError {
   constructor(label: string, deliveryUncertain = false) {
@@ -285,6 +311,15 @@ export class WhatsAppWebJsAdapter extends EventEmitter implements IWhatsAppEngin
   // Set immediately before publishing READY. The service uses this bounded window to return not-ready
   // without probing/retiring a browser that is still completing post-authentication synchronization.
   private transientCapabilityReadyAt = 0;
+  // A delivery ack can race ahead of sendMessage() returning its message model.
+  // Retain only the bounded, in-memory message-id/status pair long enough to
+  // bridge that race. No recipient, message body, OTP, hook, webhook, socket,
+  // database row, or log entry is created by this tracker.
+  private readonly transientAckSnapshots = new Map<string, TransientAckSnapshot>();
+  private readonly transientAckWaiters = new Map<string, TransientAckWaiter>();
+  private readonly transientAckHmacKey = randomBytes(32);
+  private readonly activeTransientFingerprints = new Map<string, number>();
+  private readonly transientAckSuppressions = new Map<string, number>();
 
   constructor(private readonly config: WhatsAppWebJsConfig) {
     super();
@@ -622,7 +657,14 @@ export class WhatsAppWebJsAdapter extends EventEmitter implements IWhatsAppEngin
     this.client.on('message_ack', (msg, ack) => {
       // Map the whatsapp-web.js MessageAck integer to the neutral DeliveryStatus here, at the
       // adapter boundary, so no downstream consumer ever sees engine-specific ack codes.
-      this.callbacks.onMessageAck?.(msg.id._serialized, wwebjsAckToDeliveryStatus(ack));
+      const messageId = msg.id._serialized;
+      const status = wwebjsAckToDeliveryStatus(ack);
+      const isTransient = this.isTransientAck(messageId, msg.body);
+      if (isTransient) {
+        this.rememberTransientAck(messageId, status);
+        return;
+      }
+      this.callbacks.onMessageAck?.(messageId, status);
     });
 
     this.client.on('message_revoke_everyone', (after, before) => {
@@ -891,6 +933,155 @@ export class WhatsAppWebJsAdapter extends EventEmitter implements IWhatsAppEngin
     this.callbacks.onUnresponsive?.(reason);
   }
 
+  private transientAckRank(status: DeliveryStatus): number {
+    if (status === 'read') return 3;
+    if (status === 'delivered') return 2;
+    if (status === 'sent') return 1;
+    if (status === 'pending') return 0;
+    return -1;
+  }
+
+  private transientFingerprint(text: string): string {
+    return createHmac('sha256', this.transientAckHmacKey).update(text, 'utf8').digest('hex');
+  }
+
+  private transientMessageIdFingerprint(messageId: string): string {
+    return createHmac('sha256', this.transientAckHmacKey)
+      .update('message-id\0', 'utf8')
+      .update(messageId, 'utf8')
+      .digest('hex');
+  }
+
+  private beginTransientAckCapture(text: string): string {
+    const fingerprint = this.transientFingerprint(text);
+    this.activeTransientFingerprints.set(fingerprint, (this.activeTransientFingerprints.get(fingerprint) ?? 0) + 1);
+    return fingerprint;
+  }
+
+  private endTransientAckCapture(fingerprint: string): void {
+    const count = this.activeTransientFingerprints.get(fingerprint) ?? 0;
+    if (count <= 1) this.activeTransientFingerprints.delete(fingerprint);
+    else this.activeTransientFingerprints.set(fingerprint, count - 1);
+  }
+
+  private isTransientAck(messageId: string, body: unknown): boolean {
+    const suppressionFingerprint = this.transientMessageIdFingerprint(messageId);
+    const suppressionExpiresAt = this.transientAckSuppressions.get(suppressionFingerprint);
+    if (suppressionExpiresAt !== undefined) {
+      if (suppressionExpiresAt > Date.now()) return true;
+      this.transientAckSuppressions.delete(suppressionFingerprint);
+    }
+    if (this.transientAckSnapshots.has(messageId) || this.transientAckWaiters.has(messageId)) return true;
+    return typeof body === 'string' && this.activeTransientFingerprints.has(this.transientFingerprint(body));
+  }
+
+  private suppressTransientMessageAcks(messageId: string, now = Date.now()): void {
+    for (const [fingerprint, expiresAt] of this.transientAckSuppressions) {
+      if (expiresAt <= now) this.transientAckSuppressions.delete(fingerprint);
+    }
+    const fingerprint = this.transientMessageIdFingerprint(messageId);
+    // Refresh insertion order as well as expiry so the bounded map evicts the
+    // least-recently-observed id when traffic exceeds its hard capacity.
+    this.transientAckSuppressions.delete(fingerprint);
+    this.transientAckSuppressions.set(fingerprint, now + TRANSIENT_ACK_SUPPRESSION_TTL_MS);
+    while (this.transientAckSuppressions.size > TRANSIENT_ACK_SUPPRESSION_LIMIT) {
+      const oldest = this.transientAckSuppressions.keys().next().value as string | undefined;
+      if (!oldest) break;
+      this.transientAckSuppressions.delete(oldest);
+    }
+  }
+
+  private pruneTransientAckSnapshots(now = Date.now()): void {
+    for (const [messageId, snapshot] of this.transientAckSnapshots) {
+      if (snapshot.expiresAt <= now) this.transientAckSnapshots.delete(messageId);
+    }
+    while (this.transientAckSnapshots.size > TRANSIENT_ACK_SNAPSHOT_LIMIT) {
+      const oldest = this.transientAckSnapshots.keys().next().value as string | undefined;
+      if (!oldest) break;
+      this.transientAckSnapshots.delete(oldest);
+    }
+  }
+
+  private rememberTransientAck(messageId: string, status: DeliveryStatus): void {
+    const now = Date.now();
+    this.suppressTransientMessageAcks(messageId, now);
+    this.pruneTransientAckSnapshots(now);
+    const previous = this.transientAckSnapshots.get(messageId)?.status;
+    // Delivery/read is terminal success and must never be downgraded by a late
+    // out-of-order event. A definitive failure is terminal unless delivery was
+    // already proven.
+    if (previous === 'delivered' || previous === 'read' || previous === 'failed') return;
+    if (status !== 'failed' && previous && this.transientAckRank(status) <= this.transientAckRank(previous)) return;
+
+    this.transientAckSnapshots.set(messageId, {
+      status,
+      expiresAt: now + TRANSIENT_ACK_SNAPSHOT_TTL_MS,
+    });
+    const waiter = this.transientAckWaiters.get(messageId);
+    if (!waiter) return;
+    if (status === 'delivered' || status === 'read') {
+      waiter.resolve();
+    } else if (status === 'failed') {
+      waiter.reject(new TransientTransportUnavailableError('Transient delivery was rejected', false, true));
+    }
+  }
+
+  private async waitForTransientDelivery(messageId: string, deadlineAt: number): Promise<void> {
+    this.pruneTransientAckSnapshots();
+    const current = this.transientAckSnapshots.get(messageId)?.status;
+    if (current === 'delivered' || current === 'read') {
+      this.transientAckSnapshots.delete(messageId);
+      return;
+    }
+    if (current === 'failed') {
+      this.transientAckSnapshots.delete(messageId);
+      throw new TransientTransportUnavailableError('Transient delivery was rejected', false, true);
+    }
+
+    const remainingMs = Math.max(1, deadlineAt - Date.now());
+    await new Promise<void>((resolve, reject) => {
+      const finish = (outcome?: TransientTransportUnavailableError): void => {
+        const waiter = this.transientAckWaiters.get(messageId);
+        if (waiter) clearTimeout(waiter.timer);
+        this.transientAckWaiters.delete(messageId);
+        this.transientAckSnapshots.delete(messageId);
+        if (outcome) reject(outcome);
+        else resolve();
+      };
+      const timer = setTimeout(
+        () =>
+          finish(
+            new TransientTransportUnavailableError('Transient device delivery acknowledgement is unavailable', true),
+          ),
+        remainingMs,
+      );
+      timer.unref?.();
+      this.transientAckWaiters.set(messageId, {
+        resolve: () => finish(),
+        reject: error => finish(error),
+        timer,
+      });
+      // Defensive second read: the event loop cannot normally interleave
+      // between the first snapshot read and this registration, but keeping the
+      // subscribe-and-recheck pattern makes the race contract explicit and
+      // robust if this method later gains an awaited step.
+      const latest = this.transientAckSnapshots.get(messageId)?.status;
+      if (latest === 'delivered' || latest === 'read') finish();
+      else if (latest === 'failed') {
+        finish(new TransientTransportUnavailableError('Transient delivery was rejected', false, true));
+      }
+    });
+  }
+
+  private rejectTransientAckWaiters(): void {
+    for (const [messageId, waiter] of this.transientAckWaiters) {
+      clearTimeout(waiter.timer);
+      waiter.reject(new TransientTransportUnavailableError('Transient transport disconnected before delivery', true));
+      this.transientAckWaiters.delete(messageId);
+    }
+    this.transientAckSnapshots.clear();
+  }
+
   private setStatus(status: EngineStatus): void {
     if (status !== EngineStatus.READY) {
       this.transientCapabilityReadyAt = 0;
@@ -905,6 +1096,7 @@ export class WhatsAppWebJsAdapter extends EventEmitter implements IWhatsAppEngin
     if (!client) return null;
 
     this.tearingDown = true;
+    this.rejectTransientAckWaiters();
     this.clearReadyReconcile();
     if (this.status !== EngineStatus.DISCONNECTED) {
       this.setStatus(EngineStatus.DISCONNECTED);
@@ -1190,30 +1382,52 @@ export class WhatsAppWebJsAdapter extends EventEmitter implements IWhatsAppEngin
       }
     };
     const send = async (to: string): Promise<MessageResult> => {
-      const message = await this.withTransientTimeout(
-        this.client!.sendMessage(to, text, sendOptions),
-        remainingMs(),
-        'send',
-        true,
-      );
-      if (!message) {
-        // whatsapp-web.js also returns undefined after entering the send path
-        // when WhatsApp accepted the message but no model was returned. Never
-        // retry this ambiguous result: doing so can deliver the OTP twice.
-        throw new TransientTransportUnavailableError('Transient send acknowledgement is unavailable', true);
-      }
+      // Body-HMAC matching is needed only while sendMessage has not exposed
+      // its message id and an ACK can race ahead of that result. Keeping it
+      // active through the later device-ACK wait could incorrectly capture
+      // an unrelated ordinary message with identical text.
+      const transientFingerprint = this.beginTransientAckCapture(text);
+      let messageId: string;
+      let timestamp: number;
       try {
-        const messageId = message.id?._serialized;
-        const timestamp = message.timestamp;
+        const message = await this.withTransientTimeout(
+          this.client!.sendMessage(to, text, sendOptions),
+          remainingMs(),
+          'send',
+          true,
+        );
+        if (!message) {
+          // whatsapp-web.js also returns undefined after entering the send path
+          // when WhatsApp accepted the message but no model was returned. Never
+          // retry this ambiguous result: doing so can deliver the OTP twice.
+          throw new TransientTransportUnavailableError('Transient send acknowledgement is unavailable', true);
+        }
+        const rawMessageId = message.id?._serialized;
+        const rawTimestamp = message.timestamp;
         if (
-          typeof messageId !== 'string' ||
-          messageId.trim().length === 0 ||
-          typeof timestamp !== 'number' ||
-          !Number.isFinite(timestamp) ||
-          timestamp <= 0
+          typeof rawMessageId !== 'string' ||
+          rawMessageId.trim().length === 0 ||
+          typeof rawTimestamp !== 'number' ||
+          !Number.isFinite(rawTimestamp) ||
+          rawTimestamp <= 0
         ) {
           throw new TransientTransportUnavailableError('Transient send acknowledgement is incomplete', true);
         }
+        messageId = rawMessageId;
+        timestamp = rawTimestamp;
+        // Install the id tombstone before releasing body-HMAC capture. This
+        // closes the otherwise tiny gap where an ACK could land between the
+        // send promise resolving and the id waiter being registered.
+        this.suppressTransientMessageAcks(messageId);
+        const messageAck = (message as unknown as { ack?: unknown }).ack;
+        if (typeof messageAck === 'number') {
+          this.rememberTransientAck(messageId, wwebjsAckToDeliveryStatus(messageAck));
+        }
+      } finally {
+        this.endTransientAckCapture(transientFingerprint);
+      }
+      try {
+        await this.waitForTransientDelivery(messageId, deadlineAt);
         return { id: messageId, timestamp };
       } catch (acknowledgementError) {
         if (acknowledgementError instanceof TransientTransportUnavailableError) {

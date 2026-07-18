@@ -160,8 +160,8 @@ export class TransientMessageResponseDto {
   timestamp: number;
 
   @ApiProperty({
-    enum: ['SENT'],
-    description: 'The private transient sender awaited WhatsApp Web send acceptance.',
+    enum: ['DELIVERED'],
+    description: 'The private transient sender received a device delivery or read acknowledgement.',
   })
-  deliveryStatus: 'SENT';
+  deliveryStatus: 'DELIVERED';
 }

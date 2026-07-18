@@ -7,6 +7,8 @@ export class TransientTransportUnavailableError extends Error {
     message = 'Transient text transport is temporarily unavailable',
     /** True when the engine call may have accepted the message before its response timed out. */
     readonly deliveryUncertain = false,
+    /** True once the engine entered the send path, even when a later ack definitively failed. */
+    readonly sendEntered = deliveryUncertain,
   ) {
     super(message);
     this.name = 'TransientTransportUnavailableError';

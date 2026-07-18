@@ -237,7 +237,7 @@ describe('MessageService', () => {
       expect(result).toEqual({
         messageId: 'wa-msg-1',
         timestamp: 1706868000,
-        deliveryStatus: 'SENT',
+        deliveryStatus: 'DELIVERED',
       });
       expect(transientRegistry.reserve).toHaveBeenCalledWith('sess-1', 'رمز التحقق 123456');
       expect(mockEngine.sendTransientTextMessage).toHaveBeenCalledWith('967700000001@c.us', 'رمز التحقق 123456');
@@ -325,6 +325,25 @@ describe('MessageService', () => {
       });
     });
 
+    it('keeps the ordinary suppression claim after a definitive post-send device rejection', async () => {
+      mockEngine.sendTransientTextMessage.mockRejectedValueOnce(
+        new TransientTransportUnavailableError('Transient delivery was rejected', false, true),
+      );
+
+      await expect(
+        service.sendTransientText('sess-1', {
+          chatId: '967700000001@c.us',
+          text: 'OTP 123456',
+        }),
+      ).rejects.toMatchObject({
+        status: 503,
+        response: { code: 'REJECTED' },
+      });
+
+      expect(transientRegistry.cancel).not.toHaveBeenCalled();
+      expect(transientRegistry.retainUncertain).not.toHaveBeenCalled();
+    });
+
     it.each([
       ['missing id', { timestamp: 1706868000 }],
       ['empty id', { id: '', timestamp: 1706868000 }],
@@ -381,7 +400,7 @@ describe('MessageService', () => {
       await expect(first).resolves.toEqual({
         messageId: 'wa-msg-1',
         timestamp: 1706868000,
-        deliveryStatus: 'SENT',
+        deliveryStatus: 'DELIVERED',
       });
     });
 
@@ -424,7 +443,7 @@ describe('MessageService', () => {
       ).resolves.toEqual({
         messageId: 'wa-msg-1',
         timestamp: 1706868000,
-        deliveryStatus: 'SENT',
+        deliveryStatus: 'DELIVERED',
       });
       expect(mockEngine.sendTransientTextMessage).toHaveBeenCalledTimes(1);
     });

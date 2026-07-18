@@ -49,6 +49,20 @@ session and exact message text rather than recipient ID, because WhatsApp may
 rewrite the echo target from `@c.us` to `@lid`. Multiple matching claims are
 counted independently. The registry stores no raw recipient or message body.
 
+`waitUntilMsgSent` proves only that the WhatsApp Web send operation completed;
+it is not proof that the recipient device received the code. After obtaining a
+valid message id and timestamp, the transient adapter therefore waits within
+the same ten-second deadline for WhatsApp ACK `delivered` or `read`. Only that
+result returns `deliveryStatus: DELIVERED`. A `failed` ACK is a definitive
+`REJECTED` response, while a server-sent-only result whose device ACK does not
+arrive before the deadline returns `DELIVERY_UNCERTAIN` and is never retried
+automatically. The bounded race bridge retains only message-id/status pairs in
+memory while the request is active. A separate bounded 24-hour HMAC-only
+message-id tombstone suppresses later delivery/read receipts after the request
+has completed; neither tracker stores a recipient, message body, or plaintext
+OTP. Transient ACKs therefore stay outside the ordinary log, hook, webhook,
+database, and socket lifecycle.
+
 `otp-readiness` does not trust the stored session status or method presence. It
 first requires both the durable row and the exact live engine generation to be
 `READY`, with no stop or recovery in progress, then runs an asynchronous probe
@@ -86,6 +100,6 @@ privacy proof.
 - Stop on any account warning/ban, relink loop, plaintext leak, or elevated
   delivery failure.
 
-Successful real-message acceptance still requires a QR-linked dedicated number
+Successful real-message delivery still requires a QR-linked dedicated number
 and the live leak checks documented in Aarast
 `docs/deployment/OPENWA_OTP_MVP.md`.
