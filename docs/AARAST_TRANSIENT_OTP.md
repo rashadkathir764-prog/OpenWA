@@ -54,16 +54,20 @@ first requires both the durable row and the exact live engine generation to be
 `READY`, with no stop or recovery in progress, then runs an asynchronous probe
 through the live Chromium bridge with a 1.5 second engine deadline and a 2
 second service-level safety bound (both below Aarast's 2.5 second readiness
-caller). A legitimate initializing/stopping generation simply returns
+caller). A restored whatsapp-web.js engine also has a bounded 30-second
+post-`READY` stabilization window: readiness remains false and no OTP can send,
+but the browser is not probed or destroyed while it completes post-authentication
+synchronization. A legitimate initializing/stopping generation simply returns
 `ready=false`; it is not killed. Any false probe result, error, or timeout also
-returns `ready=false` and `transientText=false`. A ghost runtime is removed from
-the live engine registry and its own Chromium force-kill starts before any
-database write. Reconnect is scheduled only after force teardown proves the old
-generation was reaped; a failed or timed-out teardown keeps both automatic
-reconnect and manual start blocked until process restart. The regular graceful
-destroy path is not used. A new engine adapter must implement and privacy-test
-both the transient sender and active probe before it can carry Aarast OTP
-traffic.
+returns `ready=false` and `transientText=false`. The readiness route is strictly
+observational: it never kills Chromium, schedules reconnect, or deletes saved
+authentication. If authenticated runtime reconciliation exceeds its deadline,
+the engine becomes `FAILED` and is reaped while its LocalAuth profile remains
+intact; re-pairing and profile deletion require an explicit operator action.
+An actual transient send timeout is different: delivery is uncertain, so that
+send path may force-reap the wedged browser while still preserving LocalAuth.
+A new engine adapter must implement and privacy-test both the transient sender
+and active probe before it can carry Aarast OTP traffic.
 
 The registry is intentionally process-local. Run one OpenWA replica for the
 single OTP session. Do not scale this transport horizontally without replacing

@@ -140,6 +140,11 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
   // and the webhook POST against firing the same status twice. Cleared on delete().
   private readonly lastDispatchedStatus = new Map<string, SessionStatus>();
 
+  // Serialize durable lifecycle writes per session. Checking engine identity before starting an async
+  // write is insufficient: an old READY/QR/DISCONNECTED write can already be in flight when the engine
+  // fails, then finish after a replacement reaches READY. The chain is the generation hand-off barrier.
+  private readonly lifecycleWriteChains = new Map<string, Promise<void>>();
+
   // Sessions currently being stopped/deleted. An in-flight executeReconnect awaits
   // engine init, so a stop/delete during that window could re-register an engine AFTER
   // teardown (orphan). stop()/delete() add the id here; executeReconnect checks it after its
@@ -310,9 +315,46 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
    * (not the graceful destroy()) is used because such an engine's browser/CDP connection is typically
    * already broken, so a graceful close would only time out before the process is reaped.
    */
-  private evictAndForceDestroy(id: string, engine: IWhatsAppEngine): void {
+  private async evictAndForceDestroy(
+    id: string,
+    engine: IWhatsAppEngine,
+    settleBeforeRelease?: (engineReaped: boolean) => Promise<unknown>,
+  ): Promise<boolean> {
+    if (!this.isLiveEngine(id, engine)) return false;
+
+    // Reserve before eviction: start() checks this set, so no replacement Chromium can open the
+    // same LocalAuth profile until the old OS process is proven reaped.
+    this.recoveringSessions.add(id);
     this.engines.delete(id);
-    void this.teardownEngineSafely(id, engine, e => e.forceDestroy(), 'force-destroy');
+    // Start the OS-level reap before any database work. A stalled status repository must never leave
+    // a known-dead Chromium alive. The recovery reservation is released only after BOTH the reap and
+    // the caller's generation-scoped terminal write have settled, so an old async write cannot finish
+    // after a replacement engine reaches READY and clobber its durable status.
+    const forceTeardown = this.teardownEngineSafely(id, engine, e => e.forceDestroy(), 'force-destroy');
+    const engineReaped = await forceTeardown;
+    if (settleBeforeRelease) {
+      try {
+        await settleBeforeRelease(engineReaped);
+      } catch (error) {
+        // Rejection is still a settled write: it cannot later overwrite a newer generation. Surface it,
+        // but do not keep a successfully-reaped session permanently wedged solely because the DB write
+        // failed; a subsequent start persists INITIALIZING before creating the replacement engine.
+        this.logger.error('Failed to settle terminal session status before releasing recovery', String(error), {
+          sessionId: id,
+          action: 'terminal_status_settle_failed',
+        });
+      }
+    }
+    if (engineReaped) {
+      this.recoveringSessions.delete(id);
+      return true;
+    }
+
+    // Teardown failure is not permission to risk two browsers on one profile. Keep the reservation
+    // until process restart and expose a durable terminal state on a best-effort basis.
+    this.sessionErrors.set(id, 'The WhatsApp runtime could not be safely terminated');
+    if (!settleBeforeRelease) void this.updateStatus(id, SessionStatus.FAILED).catch(() => undefined);
+    return false;
   }
 
   /**
@@ -613,10 +655,10 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
         // for a wedged engine, which is exactly the state this catch block is handling.
         const orphan = this.engines.get(id);
         if (orphan) {
-          this.engines.delete(id);
           this.sessionErrors.set(id, err instanceof Error ? err.message : String(err));
-          await this.teardownEngineSafely(id, orphan, e => e.forceDestroy(), 'force-destroy');
-          await this.updateStatus(id, SessionStatus.FAILED).catch(() => undefined);
+          await this.evictAndForceDestroy(id, orphan, () =>
+            this.updateStatus(id, SessionStatus.FAILED).catch(() => undefined),
+          );
         }
         throw err;
       }
@@ -812,20 +854,20 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
         }
         this.sessionErrors.delete(id);
 
-        void this.sessionRepository
-          .update(id, {
+        void this.enqueueLifecycleWrite(id, () =>
+          this.sessionRepository.update(id, {
             status: SessionStatus.READY,
             phone,
             pushName,
             connectedAt: new Date(),
             lastActiveAt: new Date(),
-          })
-          .catch(err =>
-            this.logger.warn('Failed to persist session ready state', {
-              sessionId: id,
-              error: err instanceof Error ? err.message : String(err),
-            }),
-          );
+          }),
+        ).catch(err =>
+          this.logger.warn('Failed to persist session ready state', {
+            sessionId: id,
+            error: err instanceof Error ? err.message : String(err),
+          }),
+        );
       },
       onMessage: (message): void => {
         if (!this.isLiveEngine(id, engine)) return;
@@ -1205,13 +1247,15 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
       },
       onStateChanged: (engineState: EngineStatus): void => {
         if (!this.isLiveEngine(id, engine)) return;
-        const statusMap: Record<EngineStatus, SessionStatus> = {
+        // FAILED persistence is owned by onError. Both adapters emit onError immediately after they
+        // enter FAILED; keeping a second independent write here allows it to outlive a newer engine.
+        if (engineState === EngineStatus.FAILED) return;
+        const statusMap: Partial<Record<EngineStatus, SessionStatus>> = {
           [EngineStatus.DISCONNECTED]: SessionStatus.DISCONNECTED,
           [EngineStatus.INITIALIZING]: SessionStatus.INITIALIZING,
           [EngineStatus.QR_READY]: SessionStatus.QR_READY,
           [EngineStatus.AUTHENTICATING]: SessionStatus.AUTHENTICATING,
           [EngineStatus.READY]: SessionStatus.READY,
-          [EngineStatus.FAILED]: SessionStatus.FAILED,
         };
         const newStatus = statusMap[engineState];
         if (newStatus) {
@@ -1245,12 +1289,10 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
           },
         );
 
-        void this.updateStatus(id, SessionStatus.FAILED);
-
         // onError is terminal (no reconnect is scheduled — re-scan is required). Evict the dead engine
         // and SIGKILL its process: leaving it in the map would hold a concurrency slot indefinitely and
         // make the next start() reject the session as "already started" instead of re-initializing it.
-        this.evictAndForceDestroy(id, engine);
+        void this.evictAndForceDestroy(id, engine, () => this.updateStatus(id, SessionStatus.FAILED));
       },
     });
 
@@ -1299,11 +1341,11 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
         // TRUE for the duration of the teardown await is the sole deterministic block on a concurrent
         // start() (start() clears stoppingSessions rather than rejecting on it), so delete-first would
         // open a start()-during-teardown orphan-engine window. Verified in the teardown-ordering audit.
-        this.engines.delete(id);
         // Force-kill whatever got launched so a retry doesn't collide with an orphaned browser.
         // teardownEngineSafely is itself time-bound, so this can't wedge a second time.
-        await this.teardownEngineSafely(id, engine, e => e.forceDestroy(), 'force-destroy');
-        await this.updateStatus(id, SessionStatus.DISCONNECTED);
+        await this.evictAndForceDestroy(id, engine, engineReaped =>
+          this.updateStatus(id, engineReaped ? SessionStatus.DISCONNECTED : SessionStatus.FAILED),
+        );
       }
       throw err;
     } finally {
@@ -1449,8 +1491,21 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
       // (after 10s on a hang), so reconnection proceeds either way.
       const oldEngine = this.engines.get(id);
       if (oldEngine) {
-        await this.teardownEngineSafely(id, oldEngine, e => e.destroy(), 'destroy');
-        this.engines.delete(id);
+        const engineReaped = await this.evictAndForceDestroy(id, oldEngine);
+        // A replacement must never share a LocalAuth directory with an old browser whose OS process
+        // was not proven dead. The recovery reservation intentionally remains set on failure/timeout.
+        if (!engineReaped) return;
+      }
+
+      // Any awaited teardown gives stop/delete/shutdown/manual-start time to cancel or replace this
+      // reconnect generation. Re-check ownership before creating Chromium.
+      if (
+        this.reconnectStates.get(id) !== state ||
+        this.stoppingSessions.has(id) ||
+        this.recoveringSessions.has(id) ||
+        this.shutdownService?.isShuttingDown()
+      ) {
+        return;
       }
 
       // Re-initialize
@@ -1488,11 +1543,20 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
       // exhausts its attempts strands an orphaned Chromium holding a concurrency slot, and the next
       // start() sees the session as "already started".
       const halfBuilt = this.engines.get(id);
+      let engineReaped = !this.recoveringSessions.has(id);
       if (halfBuilt) {
-        this.evictAndForceDestroy(id, halfBuilt);
+        engineReaped = await this.evictAndForceDestroy(id, halfBuilt);
       }
-      // Schedule another attempt
-      this.scheduleReconnect(id, session);
+      // Never launch a replacement beside an old browser whose teardown was not proven.
+      if (
+        engineReaped &&
+        this.reconnectStates.get(id) === state &&
+        !this.stoppingSessions.has(id) &&
+        !this.recoveringSessions.has(id) &&
+        !this.shutdownService?.isShuttingDown()
+      ) {
+        this.scheduleReconnect(id, session);
+      }
     }
   }
 
@@ -1633,6 +1697,17 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
       return { ready: false, transientText: false };
     }
 
+    // whatsapp-web.js can publish READY while a restored browser is still finishing post-auth sync.
+    // During that bounded adapter-owned window, remain unavailable without probing or force-killing
+    // the valid generation. Once the window expires, the active CDP proof below remains mandatory.
+    try {
+      if (engine.isTransientTextCapabilityStabilizing?.() === true) {
+        return { ready: false, transientText: false };
+      }
+    } catch {
+      // A broken optional hint must never bypass the authoritative active probe.
+    }
+
     let timer: ReturnType<typeof setTimeout> | undefined;
     let live: boolean;
     try {
@@ -1652,13 +1727,9 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
       if (timer) clearTimeout(timer);
     }
 
-    if (!live) {
-      // The whatsapp-web.js adapter normally reports through onUnresponsive itself. This defensive
-      // recovery covers a future/broken implementation whose probe hangs, rejects, or returns false
-      // without invoking the callback; identity gating makes the duplicate call harmless.
-      this.recoverUnresponsiveEngine(id, session, engine, 'Transient capability probe failed');
-      return { ready: false, transientText: false };
-    }
+    // Readiness is an observation, not a lifecycle command. A slow external runtime must fail closed
+    // without a GET endpoint killing Chromium, scheduling reconnect, or endangering LocalAuth.
+    if (!live) return { ready: false, transientText: false };
 
     // The probe crosses an async boundary. A stop/recovery/replacement may have begun while it was in
     // flight, so prove this exact generation is still READY before advertising send capability.
@@ -1780,21 +1851,40 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
     await engine.sendChatState(chatId, state);
   }
 
-  private async updateStatus(id: string, status: SessionStatus): Promise<void> {
-    await this.sessionRepository.update(id, { status });
-    this.logger.debug(`Session status updated to ${status}`, {
-      sessionId: id,
-      status,
-      action: 'status_update',
+  private enqueueLifecycleWrite(id: string, write: () => Promise<unknown>): Promise<void> {
+    const prior = this.lifecycleWriteChains.get(id) ?? Promise.resolve();
+    const result = prior
+      .catch(() => undefined)
+      .then(async () => {
+        await write();
+      });
+    // Keep a non-rejecting tail so one DB failure cannot poison the next terminal transition. Return
+    // `result` so the lifecycle owner still observes the original failure and can log/handle it.
+    const tail = result.catch(() => undefined);
+    this.lifecycleWriteChains.set(id, tail);
+    void tail.then(() => {
+      if (this.lifecycleWriteChains.get(id) === tail) this.lifecycleWriteChains.delete(id);
     });
-    // Mirror the status change to WS clients AND subscribed webhooks — both de-duped. Some engines signal
-    // one transition via both onStateChanged AND a dedicated callback (onQRCode/onDisconnected), which
-    // would otherwise emit/POST the same status twice; only act when it actually changed from the last one.
-    if (this.lastDispatchedStatus.get(id) !== status) {
-      this.lastDispatchedStatus.set(id, status);
-      this.eventsGateway.emitSessionStatus(id, status);
-      void this.webhookService.dispatch(id, 'session.status', { sessionId: id, status });
-    }
+    return result;
+  }
+
+  private updateStatus(id: string, status: SessionStatus): Promise<void> {
+    return this.enqueueLifecycleWrite(id, async () => {
+      await this.sessionRepository.update(id, { status });
+      this.logger.debug(`Session status updated to ${status}`, {
+        sessionId: id,
+        status,
+        action: 'status_update',
+      });
+      // Mirror the status change to WS clients AND subscribed webhooks — both de-duped. Some engines signal
+      // one transition via both onStateChanged AND a dedicated callback (onQRCode/onDisconnected), which
+      // would otherwise emit/POST the same status twice; only act when it actually changed from the last one.
+      if (this.lastDispatchedStatus.get(id) !== status) {
+        this.lastDispatchedStatus.set(id, status);
+        this.eventsGateway.emitSessionStatus(id, status);
+        void this.webhookService.dispatch(id, 'session.status', { sessionId: id, status });
+      }
+    });
   }
 
   /**

@@ -2,7 +2,6 @@ import { EventEmitter } from 'events';
 import { Client, LocalAuth, MessageMedia, MessageTypes, WAState, type Message } from 'whatsapp-web.js';
 import * as qrcode from 'qrcode';
 import * as path from 'path';
-import * as fs from 'fs';
 import {
   IWhatsAppEngine,
   EngineStatus,
@@ -247,6 +246,11 @@ export function isNoLidForUserError(err: unknown): boolean {
 
 /** Must leave headroom beneath Aarast backend's 2.5s OpenWA readiness deadline. */
 export const TRANSIENT_CAPABILITY_PROBE_TIMEOUT_MS = 1_500;
+/**
+ * A restored WhatsApp Web runtime can emit READY before its CDP bridge has finished settling. During
+ * this window OTP readiness remains fail-closed, but a slow probe must not destroy valid saved auth.
+ */
+export const TRANSIENT_CAPABILITY_STABILIZATION_MS = 30_000;
 /** Must leave headroom beneath Aarast backend's 15s send deadline, including HTTP overhead. */
 export const TRANSIENT_SEND_DEADLINE_MS = 10_000;
 /** A NoLid fallback is exceptional and must never turn into the old multi-minute getNumberId hang. */
@@ -272,15 +276,15 @@ export class WhatsAppWebJsAdapter extends EventEmitter implements IWhatsAppEngin
   private readyReconcileTimer: ReturnType<typeof setTimeout> | null = null;
   private readyReconcileStartedAt = 0;
   private readyReconcileProbeInFlight = false;
-  // Guards the stuck-auth self-heal so it runs at most once per engine: a re-paired session that still
-  // can't reach readiness fails terminally instead of looping QR -> timeout -> clear forever.
-  private stuckAuthRecoveryAttempted = false;
   // Set once teardown begins so a late 'authenticated' can't resurrect a disconnecting adapter. Not
   // reset — an adapter is single-use after teardown (the session creates a fresh one to reconnect).
   private tearingDown = false;
   // An unresponsive adapter generation is recovered exactly once. Multiple callers may observe the
   // same CDP hang, but only the first may ask SessionService to SIGKILL/reconnect this Chromium.
   private transientUnresponsiveReported = false;
+  // Set immediately before publishing READY. The service uses this bounded window to return not-ready
+  // without probing/retiring a browser that is still completing post-authentication synchronization.
+  private transientCapabilityReadyAt = 0;
 
   constructor(private readonly config: WhatsAppWebJsConfig) {
     super();
@@ -469,9 +473,9 @@ export class WhatsAppWebJsAdapter extends EventEmitter implements IWhatsAppEngin
         // During initialize() its dominant cause is a browser profile left stale by an upgrade that
         // changed the Chromium/Chrome binary (e.g. v0.8.12 amd64: Debian Chromium → Chrome for Testing,
         // #663) — but it can also follow a page navigation or a renderer crash, so advise, don't assert.
-        // The profile dir is the same one clearLocalAuth() removes on a clean re-pair. Safe to compute
-        // here: sessionDataPath is a required config field already resolved in the try block above, so
-        // this can't throw and mask the original error we are about to rethrow.
+        // The profile dir is useful to an operator deciding whether an explicit re-pair is required.
+        // Safe to compute here: sessionDataPath is a required config field already resolved in the try
+        // block above, so this can't throw and mask the original error we are about to rethrow.
         this.logger.warn(
           `"${reason}" during initialize. If this followed an OpenWA upgrade that changed the ` +
             `Chromium/Chrome binary (v0.8.12 amd64 switched Debian Chromium → Chrome for Testing), the ` +
@@ -493,7 +497,7 @@ export class WhatsAppWebJsAdapter extends EventEmitter implements IWhatsAppEngin
     // eslint-disable-next-line @typescript-eslint/no-misused-promises
     this.client.on('qr', async (qr: string) => {
       // A 'qr' buffered by a wedged page can flush during the awaited client.destroy() (teardown sets
-      // tearingDown + DISCONNECTED first) or after recoverFromStuckAuth() nulls this.client. Ignore it so a
+      // tearingDown + DISCONNECTED first) or after a terminal auth timeout. Ignore it so a
       // late event can't resurrect a disconnecting adapter to QR_READY and re-emit a stale QR. Mirrors the
       // 'authenticated' guard below; the normal first QR is unaffected (not tearing down, not FAILED, client set).
       if (this.tearingDown || this.status === EngineStatus.FAILED || !this.client) {
@@ -684,10 +688,12 @@ export class WhatsAppWebJsAdapter extends EventEmitter implements IWhatsAppEngin
       const info = this.client?.info;
       this.phoneNumber = info?.wid?.user || null;
       this.pushName = info?.pushname || null;
+      this.transientCapabilityReadyAt = Date.now();
       this.setStatus(EngineStatus.READY);
       this.callbacks.onReady?.(this.phoneNumber || '', this.pushName || '');
     } catch (error) {
       this.logger.error('Error getting client info', String(error));
+      this.transientCapabilityReadyAt = Date.now();
       this.setStatus(EngineStatus.READY);
       this.callbacks.onReady?.('', '');
     }
@@ -709,13 +715,14 @@ export class WhatsAppWebJsAdapter extends EventEmitter implements IWhatsAppEngin
         this.logger.warn(
           'Timed out waiting for WhatsApp Web runtime readiness after authentication — the saved session ' +
             'is stuck after the QR scan (usually the auto-selected WhatsApp Web build is incompatible). ' +
-            'Clearing it to re-pair; pin a known-good version via WWEBJS_WEB_VERSION (see ' +
+            'Saved authentication will be preserved; retry the session or explicitly re-pair only after ' +
+            'operator confirmation. Pin a known-good version via WWEBJS_WEB_VERSION (see ' +
             'docs/12-troubleshooting-faq.md) if it keeps recurring.',
         );
         this.clearReadyReconcile();
-        // Self-heal: don't leave the session stuck at "authenticating" forever — clear the broken auth
-        // and disconnect so the lifecycle re-pairs (a fresh QR) instead of hanging.
-        void this.recoverFromStuckAuth();
+        // A readiness observation must never delete saved authentication. Fail terminally and preserve
+        // the profile so an operator can retry/restart or explicitly choose to re-pair.
+        this.failStuckAuthPreservingProfile();
         return;
       }
 
@@ -754,39 +761,17 @@ export class WhatsAppWebJsAdapter extends EventEmitter implements IWhatsAppEngin
   }
 
   /**
-   * Recover a session that authenticated but never reached runtime readiness (stale/incompatible auth
-   * or a wedged page). Clear the broken LocalAuth and disconnect so the session lifecycle re-pairs (a
-   * fresh QR) instead of hanging at "authenticating". Runs at most once per engine — a re-paired session
-   * that still can't reach readiness fails terminally rather than looping.
+   * Stop a runtime that authenticated but never became operational while preserving LocalAuth. A GET
+   * readiness loop must never turn a transient WhatsApp/CDP stall into an irreversible QR re-pair.
+   * SessionService's onError path evicts and force-reaps this engine without deleting its profile.
    */
-  private async recoverFromStuckAuth(): Promise<void> {
-    if (this.stuckAuthRecoveryAttempted) {
-      this.setStatus(EngineStatus.FAILED);
-      this.callbacks.onError?.(
-        'WhatsApp Web could not reach readiness after re-pairing. Pin WWEBJS_WEB_VERSION to a known-good build and try again.',
-      );
-      return;
-    }
-    this.stuckAuthRecoveryAttempted = true;
-
-    const client = this.client;
-    this.client = null;
-    // Clear auth + disconnect FIRST (the recovery path), then tear the wedged client down in the
-    // background so a hung Chromium destroy can't block (or skip) the recovery.
-    await this.clearLocalAuth();
-    this.setStatus(EngineStatus.DISCONNECTED);
-    // onDisconnected drives the lifecycle's reconnect, which re-creates the engine with no saved auth
-    // → a fresh QR. (A no-op once the engine is superseded/torn down.)
-    this.callbacks.onDisconnected?.('Saved session could not be restored; cleared for re-pairing');
-    if (typeof client?.destroy === 'function') void client.destroy().catch(() => undefined);
-  }
-
-  /** Remove this session's LocalAuth directory so the next start re-pairs from a clean slate. */
-  private async clearLocalAuth(): Promise<void> {
-    const dir = path.join(path.resolve(this.config.sessionDataPath), `session-${this.config.sessionId}`);
-    await fs.promises.rm(dir, { recursive: true, force: true }).catch((error: unknown) => {
-      this.logger.warn(`Could not clear stale auth at ${dir}`, { error: String(error) });
-    });
+  private failStuckAuthPreservingProfile(): void {
+    if (this.status === EngineStatus.FAILED || this.tearingDown) return;
+    this.clearReadyReconcile();
+    this.setStatus(EngineStatus.FAILED);
+    this.callbacks.onError?.(
+      'WhatsApp Web did not reach runtime readiness; saved authentication was preserved. Retry the session or explicitly re-pair if an operator confirms the profile is invalid.',
+    );
   }
 
   private async isClientRuntimeReady(): Promise<boolean> {
@@ -819,14 +804,22 @@ export class WhatsAppWebJsAdapter extends EventEmitter implements IWhatsAppEngin
         'capability probe',
       );
       if (state !== WAState.CONNECTED) {
-        this.reportTransientUnresponsive('Transient capability probe reported a disconnected runtime');
         return false;
       }
       return true;
     } catch {
-      this.reportTransientUnresponsive('Transient capability probe failed or timed out');
       return false;
     }
+  }
+
+  isTransientTextCapabilityStabilizing(): boolean {
+    return (
+      this.status === EngineStatus.READY &&
+      Boolean(this.client) &&
+      !this.tearingDown &&
+      this.transientCapabilityReadyAt > 0 &&
+      Date.now() - this.transientCapabilityReadyAt < TRANSIENT_CAPABILITY_STABILIZATION_MS
+    );
   }
 
   /** Race one non-cancellable wwjs/CDP promise against a local wall-clock deadline. */
@@ -836,8 +829,8 @@ export class WhatsAppWebJsAdapter extends EventEmitter implements IWhatsAppEngin
     label: string,
     deliveryUncertain = false,
   ): Promise<T> {
-    // Promise.race cannot cancel its loser. Absorb a late rejection; SessionService force-kills the
-    // Chromium generation on timeout, which is the cancellation mechanism for the underlying call.
+    // Promise.race cannot cancel its loser. Absorb a late rejection. Readiness probes remain
+    // observational; actual transient-send timeouts separately request force recovery.
     operation.catch(() => undefined);
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
@@ -899,6 +892,9 @@ export class WhatsAppWebJsAdapter extends EventEmitter implements IWhatsAppEngin
   }
 
   private setStatus(status: EngineStatus): void {
+    if (status !== EngineStatus.READY) {
+      this.transientCapabilityReadyAt = 0;
+    }
     this.status = status;
     this.callbacks.onStateChanged?.(status);
     this.emit('stateChanged', status);

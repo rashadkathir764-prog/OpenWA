@@ -416,7 +416,9 @@ export interface EngineEventCallbacks {
    * could not launch, or WhatsApp rejected the stored credentials). The engine
    * has already moved to FAILED; `reason` carries a human-readable cause that
    * callers may surface to operators. Distinct from `onDisconnected`, which is
-   * recoverable and triggers reconnection.
+   * recoverable and triggers reconnection. Every engine that enters FAILED must
+   * invoke this callback immediately after its onStateChanged(FAILED) signal;
+   * lifecycle owners use onError as the single durable terminal transition.
    */
   onError?: (reason: string) => void;
   /**
@@ -457,6 +459,11 @@ export interface IWhatsAppEngine {
    * must be timeout-bounded and fail closed; method presence or cached READY state is not sufficient.
    */
   probeTransientTextCapability?(): Promise<boolean>;
+  /**
+   * Report a short post-READY stabilization window during which callers must fail closed without
+   * treating the newly connected engine as wedged. Engines without such a window leave this undefined.
+   */
+  isTransientTextCapabilityStabilizing?(): boolean;
   sendImageMessage(chatId: string, media: MediaInput): Promise<MessageResult>;
   sendVideoMessage(chatId: string, media: MediaInput): Promise<MessageResult>;
   sendAudioMessage(chatId: string, media: MediaInput): Promise<MessageResult>;

@@ -1001,7 +1001,7 @@ describe('WhatsAppWebJsAdapter ready reconciliation (#251/#273)', () => {
     client.emit('authenticated'); // re-fire 80s in — must not restart the window
     await jest.advanceTimersByTimeAsync(11_000); // 91s total since the FIRST authenticated
 
-    expect(adapter.getStatus()).toBe(EngineStatus.AUTHENTICATING);
+    expect(adapter.getStatus()).toBe(EngineStatus.FAILED);
     expect(jest.getTimerCount()).toBe(0); // gave up at 90s; not reset by the re-fire
   });
 
@@ -1078,8 +1078,8 @@ describe('WhatsAppWebJsAdapter ready reconciliation (#251/#273)', () => {
   });
 
   // A wedged page can make getState() hang (the exact #251/#273 condition). The probe must keep its
-  // own cadence (a hung probe can't stall the loop) and still honor the 90s give-up deadline.
-  it('keeps probing and self-heals (clears auth + disconnects) when getState hangs past the deadline', async () => {
+  // own cadence, honor the deadline, and never delete LocalAuth as a side effect of observation.
+  it('fails terminally while preserving auth when getState hangs past the deadline', async () => {
     jest.useFakeTimers();
     const rmSpy = jest.spyOn(fs.promises, 'rm').mockResolvedValue(undefined);
 
@@ -1088,39 +1088,37 @@ describe('WhatsAppWebJsAdapter ready reconciliation (#251/#273)', () => {
       getState: jest.fn().mockReturnValue(new Promise<never>(() => {})),
       destroy: jest.fn().mockResolvedValue(undefined),
     });
-    const onDisconnected = jest.fn();
-    (adapter as unknown as { callbacks: { onDisconnected?: jest.Mock } }).callbacks.onDisconnected = onDisconnected;
+    const onError = jest.fn();
+    (adapter as unknown as { callbacks: { onError?: jest.Mock } }).callbacks.onError = onError;
 
     client.emit('authenticated');
     await jest.advanceTimersByTimeAsync(50_000);
     expect(jest.getTimerCount()).toBe(1); // chain still alive despite the hung probe
 
     await jest.advanceTimersByTimeAsync(45_000); // ~95s total
-    expect(adapter.getStatus()).toBe(EngineStatus.DISCONNECTED); // never falsely promoted; self-healed
+    expect(adapter.getStatus()).toBe(EngineStatus.FAILED); // never falsely promoted; operator-visible failure
     expect(jest.getTimerCount()).toBe(0); // gave up at the 90s deadline
     expect(client.getState).toHaveBeenCalledTimes(1); // at-most-one-in-flight guard held
-    // Self-heal: the broken auth is cleared and a disconnect surfaced so the lifecycle re-pairs (QR).
-    expect(rmSpy).toHaveBeenCalledWith(expect.stringContaining('session-sess-1'), { recursive: true, force: true });
-    expect(onDisconnected).toHaveBeenCalled();
+    expect(rmSpy).not.toHaveBeenCalled();
+    expect(onError).toHaveBeenCalledWith(expect.stringContaining('saved authentication was preserved'));
 
     rmSpy.mockRestore();
   });
 
-  it('fails terminally on a second stuck-auth cycle (no QR -> timeout -> clear loop)', async () => {
+  it('keeps a repeated stuck-auth failure terminal and never deletes the saved profile', () => {
     const rmSpy = jest.spyOn(fs.promises, 'rm').mockResolvedValue(undefined);
     const adapter = newAdapter();
     const onError = jest.fn();
     (adapter as unknown as { callbacks: { onError?: jest.Mock } }).callbacks = { onError };
-    const recover = (adapter as unknown as { recoverFromStuckAuth: () => Promise<void> }).recoverFromStuckAuth.bind(
-      adapter,
-    );
+    const fail = (
+      adapter as unknown as { failStuckAuthPreservingProfile: () => void }
+    ).failStuckAuthPreservingProfile.bind(adapter);
 
-    await recover(); // first stuck cycle: clears + disconnects
-    expect(adapter.getStatus()).toBe(EngineStatus.DISCONNECTED);
-    await recover(); // second: terminal failure, not another clear
+    fail();
     expect(adapter.getStatus()).toBe(EngineStatus.FAILED);
-    expect(onError).toHaveBeenCalled();
-    expect(rmSpy).toHaveBeenCalledTimes(1); // auth cleared only once
+    fail();
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect(rmSpy).not.toHaveBeenCalled();
     rmSpy.mockRestore();
   });
 });
@@ -2120,7 +2118,30 @@ describe('WhatsAppWebJsAdapter transient OTP liveness and deadlines', () => {
     expect(getState).toHaveBeenCalledTimes(1);
   });
 
-  it('fails the capability probe closed and reports a hanging Chromium bridge as unresponsive', async () => {
+  it('reports a bounded post-READY stabilization window without weakening the later live probe', () => {
+    jest.useFakeTimers();
+    jest.setSystemTime(new Date('2026-07-18T00:00:00Z'));
+    const adapter = new WhatsAppWebJsAdapter({
+      sessionId: 'otp',
+      sessionDataPath: './data/sessions',
+      puppeteer: {},
+    });
+    (adapter as unknown as { status: EngineStatus }).status = EngineStatus.AUTHENTICATING;
+    (adapter as unknown as { client: unknown }).client = {
+      info: { wid: { user: '967700000001' }, pushname: 'Aarast' },
+    };
+    (
+      adapter as unknown as {
+        markReadyFromClientInfo: () => void;
+      }
+    ).markReadyFromClientInfo();
+
+    expect(adapter.isTransientTextCapabilityStabilizing()).toBe(true);
+    jest.advanceTimersByTime(30_000);
+    expect(adapter.isTransientTextCapabilityStabilizing()).toBe(false);
+  });
+
+  it('fails the capability probe closed without mutating a hanging Chromium bridge', async () => {
     jest.useFakeTimers();
     const onUnresponsive = jest.fn();
     const adapter = makeReady({ getState: jest.fn(() => new Promise(() => undefined)) }, onUnresponsive);
@@ -2129,8 +2150,8 @@ describe('WhatsAppWebJsAdapter transient OTP liveness and deadlines', () => {
     await jest.advanceTimersByTimeAsync(2_000);
 
     await expect(probe).resolves.toBe(false);
-    expect(onUnresponsive).toHaveBeenCalledTimes(1);
-    expect(adapter.getStatus()).toBe(EngineStatus.DISCONNECTED);
+    expect(onUnresponsive).not.toHaveBeenCalled();
+    expect(adapter.getStatus()).toBe(EngineStatus.READY);
   });
 
   it('bounds a hung transient send below the backend deadline and marks the engine unresponsive', async () => {
