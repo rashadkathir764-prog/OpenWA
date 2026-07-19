@@ -68,12 +68,22 @@ has completed; neither tracker stores a recipient, message body, or plaintext
 OTP. Transient ACKs therefore stay outside the ordinary log, hook, webhook,
 database, and socket lifecycle.
 
-The adapter emits one fixed-vocabulary `transient_route_outcome` event per send
-route attempt. `routeClass` is only `DIRECT_C_US` or `FALLBACK_LID`, and
-`ackResult` is only `DELIVERED`, `READ`, `FAILED`, `UNCONFIRMED`, or
-`NOT_OBSERVED`. The event never includes the recipient, message text, OTP,
-message id, or raw WhatsApp error. This is the supported production evidence
-for verifying direct-first routing without weakening the privacy boundary.
+Before entering the send path, the adapter resolves the phone WID through
+WhatsApp's existence query and accepts only the same `@c.us` or a numeric
+`@lid`. This prevents a fresh LID-migrated recipient from stalling on a local
+`@c.us` model at server-sent ACK 1. Resolution never populates the ordinary
+recipient cache or `LidMappingStore`. The only retry is a bounded migration
+race: a server-confirmed `@c.us` must first fail explicitly with `No LID for
+user`, then a second resolution must return a different valid `@lid`. No
+post-send uncertain result is ever retried.
+
+The adapter emits one fixed-vocabulary `transient_route_outcome` event per
+resolution/send route attempt. `routeClass` is only `CANONICAL_LOOKUP`,
+`CANONICAL_C_US`, `CANONICAL_LID`, or `REFRESHED_LID`, and `ackResult` is only
+`DELIVERED`, `READ`, `FAILED`, `UNCONFIRMED`, or `NOT_OBSERVED`. The event never
+includes the recipient, message text, OTP, message id, or raw WhatsApp error.
+This is the supported production evidence for verifying canonical routing
+without weakening the privacy boundary.
 
 `otp-readiness` does not trust the stored session status or method presence. It
 first requires both the durable row and the exact live engine generation to be

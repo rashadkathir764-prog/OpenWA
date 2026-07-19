@@ -254,8 +254,8 @@ export const TRANSIENT_CAPABILITY_PROBE_TIMEOUT_MS = 1_500;
 export const TRANSIENT_CAPABILITY_STABILIZATION_MS = 30_000;
 /** Must leave headroom beneath Aarast backend's 15s send deadline, including HTTP overhead. */
 export const TRANSIENT_SEND_DEADLINE_MS = 10_000;
-/** A NoLid fallback is exceptional and must never turn into the old multi-minute getNumberId hang. */
-export const TRANSIENT_LID_RESOLUTION_TIMEOUT_MS = 1_500;
+/** Canonical identity resolution must never turn into the old multi-minute getNumberId hang. */
+export const TRANSIENT_CANONICAL_RESOLUTION_TIMEOUT_MS = 1_500;
 
 /**
  * A WhatsApp server acknowledgement (ACK 1) is not proof that the recipient's
@@ -277,7 +277,7 @@ interface TransientAckSnapshot {
 }
 
 type TransientConfirmedAck = 'delivered' | 'read';
-type TransientRouteClass = 'DIRECT_C_US' | 'FALLBACK_LID';
+type TransientRouteClass = 'CANONICAL_LOOKUP' | 'CANONICAL_C_US' | 'CANONICAL_LID' | 'REFRESHED_LID';
 type TransientAckResult = 'DELIVERED' | 'READ' | 'FAILED' | 'UNCONFIRMED' | 'NOT_OBSERVED';
 
 interface TransientAckWaiter {
@@ -1325,8 +1325,10 @@ export class WhatsAppWebJsAdapter extends EventEmitter implements IWhatsAppEngin
   /**
    * OTP/private machine-text path. Unlike resolveSendId/sendResolved, this deliberately does not
    * populate resolvedSendIds or LidMappingStore: both would retain the recipient beyond the send.
-   * It still resolves @c.us to WhatsApp's current @lid when required and retries that resolution once
-   * for the same migration race handled by ordinary sends.
+   * It resolves the phone WID through WhatsApp before entering the send path because a fresh,
+   * LID-migrated recipient can otherwise produce only a local/server-sent acknowledgement on @c.us
+   * without reaching the recipient device. A second resolution is allowed only after the first
+   * server-confirmed @c.us races with an explicit `No LID for user` send rejection.
    */
   async sendTransientTextMessage(chatId: string, text: string): Promise<MessageResult> {
     this.ensureReady();
@@ -1347,8 +1349,8 @@ export class WhatsAppWebJsAdapter extends EventEmitter implements IWhatsAppEngin
       try {
         const wid = await this.withTransientTimeout(
           this.getNumberId(userPart(chatId)),
-          Math.min(TRANSIENT_LID_RESOLUTION_TIMEOUT_MS, remainingMs()),
-          'NoLid resolution',
+          Math.min(TRANSIENT_CANONICAL_RESOLUTION_TIMEOUT_MS, remainingMs()),
+          'canonical recipient resolution',
         );
         if (!wid || (wid !== chatId && !/^\d+@lid$/.test(wid))) {
           throw new TransientTransportUnavailableError('Transient recipient canonical resolution is unavailable');
@@ -1358,12 +1360,12 @@ export class WhatsAppWebJsAdapter extends EventEmitter implements IWhatsAppEngin
         return wid;
       } catch (resolutionError) {
         if (resolutionError instanceof TransientOperationTimeoutError) {
-          this.reportTransientUnresponsive('Transient NoLid resolution timed out');
+          this.reportTransientUnresponsive('Transient canonical recipient resolution timed out');
         }
         if (resolutionError instanceof TransientTransportUnavailableError) {
           throw resolutionError;
         }
-        throw new TransientTransportUnavailableError('Transient NoLid resolution is unavailable');
+        throw new TransientTransportUnavailableError('Transient canonical recipient resolution is unavailable');
       }
     };
     const ackResultForError = (error: unknown): TransientAckResult => {
@@ -1430,13 +1432,21 @@ export class WhatsAppWebJsAdapter extends EventEmitter implements IWhatsAppEngin
       }
     };
 
-    let outcome: Awaited<ReturnType<typeof send>>;
-    let routeClass: TransientRouteClass = 'DIRECT_C_US';
+    let to: string;
     try {
-      // The neutral phone WID is always the first send target, including a
-      // recipient with no local chat. A read-only chat lookup is not delivery
-      // evidence and must not redirect a fresh recipient to @lid pre-emptively.
-      outcome = await send(chatId);
+      // QueryWidExists is the authoritative phone -> current WhatsApp identity boundary. Resolve
+      // before sending so a fresh migrated account is addressed by its confirmed @lid rather than a
+      // locally-created @c.us chat model that may never progress beyond ACK 1.
+      to = await resolveCanonicalRecipient();
+    } catch (resolutionError) {
+      this.logTransientRouteOutcome('CANONICAL_LOOKUP', 'NOT_OBSERVED');
+      throw resolutionError;
+    }
+
+    let outcome: Awaited<ReturnType<typeof send>>;
+    let routeClass: TransientRouteClass = to.endsWith('@lid') ? 'CANONICAL_LID' : 'CANONICAL_C_US';
+    try {
+      outcome = await send(to);
     } catch (error) {
       if (error instanceof TransientOperationTimeoutError) {
         this.logTransientRouteOutcome(routeClass, ackResultForError(error));
@@ -1456,13 +1466,16 @@ export class WhatsAppWebJsAdapter extends EventEmitter implements IWhatsAppEngin
       }
 
       this.logTransientRouteOutcome(routeClass, 'NOT_OBSERVED');
+      if (to !== chatId) {
+        throw new TransientTransportUnavailableError('Transient canonical recipient is unavailable');
+      }
       const fresh = await resolveCanonicalRecipient();
-      if (fresh === chatId) {
-        // Retrying the same address after No LID cannot change the failure
-        // condition. Only a distinct, validated @lid enables the one fallback.
+      if (fresh === to) {
+        // Retrying the same server-confirmed address cannot change the failure condition. Only a
+        // distinct, validated @lid proves that the contact migrated between resolution and send.
         throw new TransientTransportUnavailableError('Transient recipient canonical resolution is unavailable');
       }
-      routeClass = 'FALLBACK_LID';
+      routeClass = 'REFRESHED_LID';
       try {
         outcome = await send(fresh);
       } catch (retryError) {
