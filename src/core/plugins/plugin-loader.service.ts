@@ -71,7 +71,8 @@ const SANDBOX_MAX_INFLIGHT_CAPS = 32;
 
 /**
  * Host process.env keys an untrusted plugin worker is allowed to see. Everything else — secrets like
- * API_MASTER_KEY, API_KEY_PEPPER, the DATABASE_/REDIS_ vars, DOCKER_HOST — is withheld. The worker is
+ * API_MASTER_KEY, API_KEY_PEPPER, API_KEY_PREVIOUS_PEPPER, the DATABASE_/REDIS_ vars, DOCKER_HOST —
+ * is withheld. The worker is
  * a thread, so it needs no PATH to start and require() resolves via module paths, not env.
  */
 const SANDBOX_ENV_ALLOWLIST = ['NODE_ENV', 'NODE_EXTRA_CA_CERTS', 'TZ'] as const;

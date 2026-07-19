@@ -104,7 +104,10 @@ privacy proof.
 
 - Build this exact reviewed source; never deploy `latest` or an unrelated image.
 - Set a strong `API_MASTER_KEY` and `API_KEY_PEPPER` from a secret store before
-  the first boot. Changing the pepper requires rotating every API key.
+  the first boot. To rotate the pepper without losing the master credential, boot once with the
+  unchanged `API_MASTER_KEY`, the new `API_KEY_PEPPER`, and the old value in
+  `API_KEY_PREVIOUS_PEPPER`. Startup atomically re-hashes only the master key; ordinary keys never
+  fall back to the old pepper and must be re-issued. Remove `API_KEY_PREVIOUS_PEPPER` after success.
 - Keep OpenWA private; expose an operator-only loopback or protected QR path.
 - Disable plugins, webhooks, inbound automation, and unused Redis integration.
 - Use a dedicated disposable WhatsApp number and protected session volume.

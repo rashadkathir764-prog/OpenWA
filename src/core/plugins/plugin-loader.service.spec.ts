@@ -37,6 +37,7 @@ describe('buildSandboxWorkerEnv', () => {
       NODE_EXTRA_CA_CERTS: '/certs/ca.pem',
       API_MASTER_KEY: 'super-secret',
       API_KEY_PEPPER: 'pepper',
+      API_KEY_PREVIOUS_PEPPER: 'previous-pepper',
       DATABASE_PASSWORD: 'dbpw',
       DATABASE_URL: 'postgres://u:p@host/db',
       REDIS_URL: 'redis://u:p@host',
@@ -50,6 +51,7 @@ describe('buildSandboxWorkerEnv', () => {
     // Host secrets must never reach an untrusted plugin.
     expect(env.API_MASTER_KEY).toBeUndefined();
     expect(env.API_KEY_PEPPER).toBeUndefined();
+    expect(env.API_KEY_PREVIOUS_PEPPER).toBeUndefined();
     expect(env.DATABASE_PASSWORD).toBeUndefined();
     expect(env.DATABASE_URL).toBeUndefined();
     expect(env.REDIS_URL).toBeUndefined();

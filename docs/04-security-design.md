@@ -531,7 +531,7 @@ flowchart TB
 | Database credentials | Environment variable | 90 days |
 | Redis password | Environment variable | 90 days |
 | API master key (`API_MASTER_KEY`) | Environment variable | 180 days |
-| API key pepper (`API_KEY_PEPPER`) | Environment variable | Rotating it invalidates all existing key hashes |
+| API key pepper (`API_KEY_PEPPER`) | Environment variable | Ordinary API keys must be re-issued. The unchanged `API_MASTER_KEY` can be migrated atomically for one restart by also setting the old pepper as `API_KEY_PREVIOUS_PEPPER`; there is no old-pepper authentication fallback. |
 | Webhook secrets | Database — **plaintext**; never returned by the API | Per webhook |
 | Session auth state | File system (data volume) — **not encrypted** | Never (tied to the WA session) |
 
@@ -609,7 +609,7 @@ const dbPassword = getSecret('DATABASE_PASSWORD');
 
 ### Key Rotation Procedure
 
-> **Not applicable today.** OpenWA stores no encrypted-at-rest data (see §4.4), so there is no data-encryption key to rotate and no `rotateEncryptionKey()` in the codebase. The flow below is illustrative for if/when field-level encryption is added. To rotate the `API_MASTER_KEY` or `API_KEY_PEPPER`, use the API-key endpoints (§4.2) — rotating the pepper invalidates existing key hashes.
+> **Not applicable today.** OpenWA stores no encrypted-at-rest data (see §4.4), so there is no data-encryption key to rotate and no `rotateEncryptionKey()` in the codebase. The flow below is illustrative for if/when field-level encryption is added. Rotating `API_KEY_PEPPER` invalidates ordinary API-key hashes, so those keys must be re-issued. To preserve only the unchanged `API_MASTER_KEY`, boot once with the new `API_KEY_PEPPER` and the old value in `API_KEY_PREVIOUS_PEPPER`; startup migrates that exact master hash atomically and never accepts other keys under the old pepper. Remove `API_KEY_PREVIOUS_PEPPER` after a successful restart.
 
 ```mermaid
 flowchart TB

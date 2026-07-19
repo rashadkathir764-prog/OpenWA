@@ -8,6 +8,7 @@ import { join } from 'path';
 import { writeSecretFile } from '../../common/utils/secret-file';
 import { ipMatches } from '../../common/utils/ip';
 import { hashApiKey } from './api-key-hash';
+import { migrateApiMasterKeyPepper } from './api-key-pepper-migration';
 import { ApiKey, ApiKeyRole } from './entities/api-key.entity';
 import { CreateApiKeyDto, UpdateApiKeyDto } from './dto';
 import { createLogger } from '../../common/services/logger.service';
@@ -60,6 +61,13 @@ export class AuthService implements OnModuleInit {
   ) {}
 
   async onModuleInit(): Promise<void> {
+    const pepperMigration = await migrateApiMasterKeyPepper(this.apiKeyRepository);
+    if (pepperMigration === 'migrated') {
+      this.logger.log('API master key hash migrated to the current pepper', {
+        action: 'api_master_key_pepper_migrated',
+      });
+    }
+
     // Seed a default API key if none exist
     const count = await this.apiKeyRepository.count();
     let displayKey: string;

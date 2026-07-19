@@ -7,6 +7,19 @@ describe('validateEnv', () => {
     expect(() => validateEnv({})).not.toThrow();
   });
 
+  it('requires a current pepper and master key for a previous-pepper migration', () => {
+    expect(() => validateEnv({ API_KEY_PREVIOUS_PEPPER: 'old' })).toThrow(/API_KEY_PEPPER.*API_MASTER_KEY/s);
+    expect(() =>
+      validateEnv({ API_KEY_PREVIOUS_PEPPER: 'old', API_KEY_PEPPER: 'new', API_MASTER_KEY: 'master' }),
+    ).not.toThrow();
+  });
+
+  it('rejects a no-op pepper migration', () => {
+    expect(() =>
+      validateEnv({ API_KEY_PREVIOUS_PEPPER: 'same', API_KEY_PEPPER: 'same', API_MASTER_KEY: 'master' }),
+    ).toThrow(/must differ/);
+  });
+
   it('rejects a DATABASE_TYPE typo instead of silently falling back to SQLite', () => {
     expect(() => validateEnv({ DATABASE_TYPE: 'postgre' })).toThrow(/DATABASE_TYPE/);
   });

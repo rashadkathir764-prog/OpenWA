@@ -577,5 +577,23 @@ describe('AuthService', () => {
       const queried = await queriedHash('owa_raw_key');
       expect(queried).toBe(createHash('sha256').update('owa_raw_key').digest('hex'));
     });
+
+    it('never falls back to API_KEY_PREVIOUS_PEPPER for an ordinary transport key', async () => {
+      process.env = {
+        ...ORIGINAL_ENV,
+        API_KEY_PEPPER: 'current-server-pepper',
+        API_KEY_PREVIOUS_PEPPER: 'previous-server-pepper',
+      };
+
+      const queried = await queriedHash('ordinary-transport-key');
+
+      expect(queried).toBe(
+        createHmac('sha256', 'current-server-pepper').update('ordinary-transport-key').digest('hex'),
+      );
+      expect(queried).not.toBe(
+        createHmac('sha256', 'previous-server-pepper').update('ordinary-transport-key').digest('hex'),
+      );
+      expect(repository.findOne).toHaveBeenCalledTimes(1);
+    });
   });
 });

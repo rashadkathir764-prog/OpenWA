@@ -104,6 +104,24 @@ export function validateEnv(config: EnvConfig): EnvConfig {
   checkPort('DATABASE_PORT');
   checkPort('REDIS_PORT');
 
+  // Pepper rotation is a one-way startup migration of API_MASTER_KEY only. Reject a partial or
+  // no-op transition before any database/auth service starts; there is deliberately no dual-pepper
+  // validation fallback for ordinary API keys.
+  const previousApiKeyPepper = str('API_KEY_PREVIOUS_PEPPER');
+  if (previousApiKeyPepper !== undefined) {
+    const currentApiKeyPepper = str('API_KEY_PEPPER');
+    const apiMasterKey = str('API_MASTER_KEY');
+    if (currentApiKeyPepper === undefined) {
+      errors.push('API_KEY_PEPPER is required when API_KEY_PREVIOUS_PEPPER is set');
+    }
+    if (apiMasterKey === undefined) {
+      errors.push('API_MASTER_KEY is required when API_KEY_PREVIOUS_PEPPER is set');
+    }
+    if (currentApiKeyPepper !== undefined && currentApiKeyPepper === previousApiKeyPepper) {
+      errors.push('API_KEY_PREVIOUS_PEPPER must differ from API_KEY_PEPPER');
+    }
+  }
+
   // Other numeric knobs: a non-integer (e.g. `RATE_LIMIT_SHORT_LIMIT=abc`) parses to NaN downstream,
   // which silently disables the corresponding limit/timeout. Reject at boot instead of coercing.
   const checkNonNegativeInt = (key: string): void => {
